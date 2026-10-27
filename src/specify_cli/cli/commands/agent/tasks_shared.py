@@ -48,6 +48,7 @@ from specify_cli.cli.commands.agent.tasks_parsing_validation import (
     LaneSpecsDiffUnreadableError,
     _validate_ready_for_review as _seam_validate_ready_for_review,
 )
+from specify_cli.cli.console import err_console
 from specify_cli.cli.selector_resolution import resolve_mission_handle
 from specify_cli.coordination.coherence import is_coord_residue_churn
 from specify_cli.core.constants import KITTY_SPECS_DIR, is_occurrence_map_path
@@ -587,9 +588,9 @@ def _validate_ready_for_review(
     namespace at call time so the existing ``@patch("...agent.tasks.<name>")``
     contracts (e.g. ``get_main_repo_root``, ``get_mission_type``,
     ``get_feature_target_branch``, ``resolve_workspace_for_wp``, the git
-    helpers, and ``console``) continue to apply unchanged. Behaviour,
-    validation order, error strings, and the (bool, list[str]) return shape
-    are preserved exactly.
+    helpers) continue to apply unchanged. The validators' informational
+    notes go to ``err_console`` (#6651). Behaviour, validation order, error
+    strings, and the (bool, list[str]) return shape are preserved exactly.
     """
     from specify_cli.cli.commands.agent import tasks as _tasks
 
@@ -611,7 +612,9 @@ def _validate_ready_for_review(
         behind_commits_touch_only_planning_artifacts=_tasks._behind_commits_touch_only_planning_artifacts,
         filter_runtime_state_paths=_tasks._filter_runtime_state_paths,
         list_wp_branch_specs_changes_for_guard=_tasks._list_wp_branch_specs_changes_for_guard,
-        console=_tasks.console,
+        # The validators only print informational notes; stderr keeps a
+        # ``move-task --json`` stdout to the one JSON document (#6651).
+        console=err_console,
     )
     return verdict
 

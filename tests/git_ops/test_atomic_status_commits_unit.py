@@ -565,6 +565,34 @@ Test content.
 
     @patch("specify_cli.cli.commands.agent.tasks.locate_project_root")
     @patch("specify_cli.cli.commands.agent.tasks._find_mission_slug")
+    def test_move_task_json_keeps_benign_dirty_note_off_stdout(
+        self,
+        mock_slug: Mock,
+        mock_root: Mock,
+        git_repo_with_feature: Path,
+    ) -> None:
+        """--json stdout stays one JSON document when benign dirty files are ignored (#6651)."""
+        repo = git_repo_with_feature
+        mock_root.return_value = repo
+        mock_slug.return_value = "017-test-feature"
+
+        # mark-status leaves status.json uncommitted; the readiness check
+        # classifies it as benign and prints an informational note.
+        feature_dir = repo / "kitty-specs" / "017-test-feature"
+        (feature_dir / "status.json").write_text("{}\n")
+
+        result = runner.invoke(
+            app,
+            ["move-task", "WP01", "--to", "for_review", "--json"],
+        )
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        assert payload["result"] == "success"
+        assert "unrelated dirty file(s) ignored" in result.stderr
+
+    @patch("specify_cli.cli.commands.agent.tasks.locate_project_root")
+    @patch("specify_cli.cli.commands.agent.tasks._find_mission_slug")
     def test_move_task_holds_feature_lock_through_safe_commit(
         self,
         mock_slug: Mock,
