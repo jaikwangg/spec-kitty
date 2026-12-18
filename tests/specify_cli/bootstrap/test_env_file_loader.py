@@ -521,3 +521,26 @@ def test_bare_import_without_operator_env_file_is_silent(tmp_path: Path) -> None
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     assert result.stderr == ""
+@pytest.mark.integration
+def test_unreadable_env_file_at_cli_startup_exits_cleanly_without_traceback(tmp_path: Path) -> None:
+    """OperatorEnvFileUnreadableError during CLI startup prints a clean error and exits 1."""
+    repo = tmp_path / "unreadable_repo"
+    (repo / ".kittify" / ".kitty.env").mkdir(parents=True)
+    env = _subprocess_env(tmp_path)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, specify_cli; sys.argv = ['spec-kitty', '--version']; specify_cli.main()",
+        ],
+        cwd=repo,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 1
+    assert "Error: Cannot read operator env file" in result.stderr
+    assert "Traceback" not in result.stderr
