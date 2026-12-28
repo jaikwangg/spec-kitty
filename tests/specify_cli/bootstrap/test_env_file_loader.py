@@ -521,12 +521,28 @@ def test_bare_import_without_operator_env_file_is_silent(tmp_path: Path) -> None
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     assert result.stderr == ""
+
+
 @pytest.mark.integration
-def test_unreadable_env_file_at_cli_startup_exits_cleanly_without_traceback(tmp_path: Path) -> None:
-    """OperatorEnvFileUnreadableError during CLI startup prints a clean error and exits 1."""
-    repo = tmp_path / "unreadable_repo"
-    (repo / ".kittify" / ".kitty.env").mkdir(parents=True)
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        pytest.param(None, "Error: Cannot read operator env file", id="unreadable-env-file"),
+        pytest.param(
+            "env_file: ${UNSET_TEST_VAR}/.kitty.env\n", "Error: The env_file setting in .kittify/config.yaml cannot be resolved.", id="unresolved-pointer"
+        ),
+    ],
+)
+def test_broken_env_file_setup_at_cli_startup_exits_cleanly_without_traceback(tmp_path: Path, config: str | None, message: str) -> None:
+    """A broken operator env file setup stops the CLI with one clear error and exit code 1."""
+    kittify = tmp_path / "broken_repo" / ".kittify"
+    if config is None:
+        (kittify / ".kitty.env").mkdir(parents=True)
+    else:
+        kittify.mkdir(parents=True)
+        (kittify / "config.yaml").write_text(config, encoding="utf-8")
     env = _subprocess_env(tmp_path)
+    env.pop("UNSET_TEST_VAR", None)
 
     result = subprocess.run(
         [
@@ -534,7 +550,7 @@ def test_unreadable_env_file_at_cli_startup_exits_cleanly_without_traceback(tmp_
             "-c",
             "import sys, specify_cli; sys.argv = ['spec-kitty', '--version']; specify_cli.main()",
         ],
-        cwd=repo,
+        cwd=kittify.parent,
         env=env,
         text=True,
         capture_output=True,
@@ -542,5 +558,5 @@ def test_unreadable_env_file_at_cli_startup_exits_cleanly_without_traceback(tmp_
     )
 
     assert result.returncode == 1
-    assert "Error: Cannot read operator env file" in result.stderr
+    assert message in result.stderr
     assert "Traceback" not in result.stderr

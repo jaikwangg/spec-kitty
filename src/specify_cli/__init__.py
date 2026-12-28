@@ -516,6 +516,7 @@ def main() -> None:
     # the CLI starts, and not when the package is imported (#8197): importing ``specify_cli``
     # as a library or from a test harness leaves ``os.environ`` alone. First, so every
     # reader below sees the values.
+    from kernel.env_expand import UnresolvedEnvTokenError
     from specify_cli.bootstrap.env_file import (
         OperatorEnvFileUnreadableError,
         load_operator_env_file,
@@ -525,6 +526,9 @@ def main() -> None:
         load_operator_env_file()
     except OperatorEnvFileUnreadableError as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except UnresolvedEnvTokenError as exc:
+        print(f"Error: The env_file setting in .kittify/config.yaml cannot be resolved. {exc}", file=sys.stderr)
         raise SystemExit(1) from None
 
     # FR-130 / FR-131: Install the CLI logging bootstrap early — before the
