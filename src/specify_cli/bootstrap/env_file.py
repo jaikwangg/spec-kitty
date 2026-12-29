@@ -32,17 +32,19 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 import warnings
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 
 from kernel.ancestor_walk import find_ancestor
-from kernel.env_expand import expand_env_template
+from kernel.env_expand import UnresolvedEnvTokenError, expand_env_template
 from kernel.paths import get_runtime_state_root
 
 __all__ = [
     "OperatorEnvFileUnreadableError",
     "load_operator_env_file",
+    "load_operator_env_file_or_exit",
     "parse_env_file",
 ]
 
@@ -285,3 +287,17 @@ def load_operator_env_file(
     merged = {**home_values, **repo_values}
     for key, value in merged.items():
         target_environ.setdefault(key, value)
+
+
+def load_operator_env_file_or_exit() -> None:
+    """:func:`load_operator_env_file` for an entry point a person runs: a broken setup ends it with one error line and exit code 1."""
+    try:
+        load_operator_env_file()
+    except OperatorEnvFileUnreadableError as exc:
+        message = str(exc)
+    except UnresolvedEnvTokenError as exc:
+        message = f"The env_file setting in .kittify/config.yaml cannot be resolved. {exc}"
+    else:
+        return
+    print(f"Error: {message}", file=sys.stderr)
+    raise SystemExit(1)

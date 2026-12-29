@@ -222,7 +222,7 @@ def _detect_ownership_scope(
 
 
 if __name__ == "__main__":
-    from specify_cli.bootstrap.env_file import load_operator_env_file
+    from specify_cli.bootstrap.env_file import load_operator_env_file_or_exit
 
-    load_operator_env_file()
+    load_operator_env_file_or_exit()
     sys.exit(main())

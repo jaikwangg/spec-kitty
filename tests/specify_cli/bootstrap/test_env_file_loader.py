@@ -524,6 +524,7 @@ def test_bare_import_without_operator_env_file_is_silent(tmp_path: Path) -> None
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("entry", [["specify_cli", "--version"], ["specify_cli.policy.commit_guard_hook", "."]], ids=["cli", "commit-guard"])
 @pytest.mark.parametrize(
     ("config", "message"),
     [
@@ -533,8 +534,8 @@ def test_bare_import_without_operator_env_file_is_silent(tmp_path: Path) -> None
         ),
     ],
 )
-def test_broken_env_file_setup_at_cli_startup_exits_cleanly_without_traceback(tmp_path: Path, config: str | None, message: str) -> None:
-    """A broken operator env file setup stops the CLI with one clear error and exit code 1."""
+def test_broken_env_file_setup_at_cli_startup_exits_cleanly_without_traceback(tmp_path: Path, config: str | None, message: str, entry: list[str]) -> None:
+    """A broken operator env file setup stops the CLI and the commit guard with one clear error and exit code 1."""
     kittify = tmp_path / "broken_repo" / ".kittify"
     if config is None:
         (kittify / ".kitty.env").mkdir(parents=True)
@@ -545,11 +546,7 @@ def test_broken_env_file_setup_at_cli_startup_exits_cleanly_without_traceback(tm
     env.pop("UNSET_TEST_VAR", None)
 
     result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys, specify_cli; sys.argv = ['spec-kitty', '--version']; specify_cli.main()",
-        ],
+        [sys.executable, "-m", *entry],
         cwd=kittify.parent,
         env=env,
         text=True,
