@@ -401,24 +401,26 @@ Every other module map is a derived view.
 
 ### External Contract Packages
 
-`spec-kitty-events` is a true external package dependency of the Spec Kitty CLI. Treat it like a normal third-party Python library with Spec Kitty-owned governance:
+Core's external contract packages include the clients Events generates from its service contracts
+(`openkitty-events-mission-status-client`, `openkitty-events-mission-write-client`). Treat them like normal third-party Python libraries with Spec Kitty-owned governance:
 
-- Consume released artifacts from the package's supported distribution channel through the normal dependency graph.
-- Do not vendor its source into the CLI package.
+- Consume released artifacts from their supported distribution channel through the normal dependency graph.
+- Do not vendor their source into the CLI package.
 - Do not commit path dependencies, editable installs, or moving branch refs for production or release builds.
 - Use SemVer-compatible dependency ranges in library/package metadata where compatibility allows; keep exact artifact resolution in lockfiles and release records.
 - Validate cross-repo behavior with consumer tests and compatibility fixtures rather than forcing every sibling package to release in lockstep.
 
-`spec-kitty-events` owns event envelopes, payload schemas, committed fixtures, replay helpers, and event compatibility rules.
+The `spec-kitty-events` repository owns event contracts, payload schemas, fixtures and event compatibility rules. Core no longer depends on
+its Python package.
 
 **Events services (ADR `2026-10-29-1`).** `spec-kitty-events` also owns the events
 domain's Java services: the Mission Status Read API, the Mission Write API / event-log write
 core, the shared `domain-model` and `event-log` libraries, and the `mission-status` and
-`mission-write` contracts. It releases them on a separate `service-vX.Y.Z` line (a JVM jar,
-native binaries for the targets its owner builds, contract bundles and conformance fixtures,
-each with a sha256). Core consumes `spec-kitty-events` as two artifact kinds:
+`mission-write` contracts. It releases them together with the generated clients under one tag,
+`vX.Y.Z` since 13.0.0 (a JVM jar, native binaries for the targets its owner builds, contract
+bundles and conformance fixtures, each with a sha256). Core consumes `spec-kitty-events` as two artifact kinds:
 
-- **the Python package**, a SemVer range plus `uv.lock`;
+- **the two generated clients**, a SemVer range plus `uv.lock`, at the release the service pins name;
 - **the pinned service build**, which core pins with one lockfile per service
   (`pins/<service>.source.yaml`: tag, commit and per-asset sha256), bumped only through
   `spec-kitty service vendor`: `pins/read-service.source.yaml` and `pins/write-service.source.yaml`.
@@ -426,20 +428,18 @@ each with a sha256). Core consumes `spec-kitty-events` as two artifact kinds:
 The `spec-kitty-cli` wheel stays pure: it ships the pins, never a service binary. The CLI
 fetches the host binary on first need, executes it only when its digest matches the pin, and
 fails closed with a named code and remedy when it cannot. There is no Python fallback writer.
-Decided, and being built by Mission `authored-states-and-asset-guards-01MAPJKZ`: Core reads and
-writes status only through the Events read and write services and their released clients. The CLI
-launches both, bounded by a configured root, and never addresses ledger files, their location or
-their persistence, which the services own (Operator rulings, 25 Dec 2026). Today both services are
-pinned and no command uses them yet: the CLI records and reads status through the Events services. The
-client side that stays in core: the EventBridge port, the service launcher and the pinned clients.
+Core reads and writes a Mission's status and its other rows only through the Events read and write
+services and their released clients. The CLI launches both, bounded by a configured root, and never
+addresses ledger files, their location or their persistence, which the services own (Operator
+rulings, 25 Dec 2026). The client side that stays in core: the EventBridge port, the service
+launcher and the pinned clients.
 `make dev-setup` fetches the pinned extras only, CI jobs fetch through the `sync-services`
 action, and `release.yml` verifies the service pins before it builds. Core holds no copy of
 the services or their contracts (only the five handoff fixtures `contracts/fixtures/fixture_0*.json`);
 `tests/architectural/test_events_cutover_absent.py` keeps them absent. Java work on these
 modules is done in `spec-kitty-events`. `docs/architecture/event-ledger-writers-and-readers.md`
 stays frozen in core; corrections to it are made in `spec-kitty-events` (ADR `2026-10-29-1`
-D-1). Still open: binding the EventBridge to the write service (#6195) and moving the readers to
-the read service.
+D-1).
 
 Charter is reached only as a service, through the provider seam and the optional
 `openkitty-charter-client` package (see Architecture: Governance and Mission Types).
@@ -449,7 +449,7 @@ Charter is reached only as a service, through the provider seam and the optional
 Mission runtime behavior is CLI-owned implementation code, not an external shared dependency for the CLI release path.
 
 - Runtime code used by `spec-kitty next` and mission execution should live inside this repository.
-- CLI runtime code may consume `spec-kitty-events` as an external package contract where needed.
+- CLI runtime code reaches Events only through its services and their generated clients.
 - The CLI must not require the standalone `spec-kitty-runtime` PyPI package at runtime.
 - Do not add release gates that require publishing `spec-kitty-runtime` before the CLI can ship.
 

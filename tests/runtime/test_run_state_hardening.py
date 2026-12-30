@@ -35,6 +35,8 @@ from runtime.next._internal_runtime import MissionRunRef
 from runtime.next._internal_runtime.engine import MissionRunSnapshot, _append_event, _read_snapshot, _write_snapshot
 from runtime.next._internal_runtime.schema import MissionRuntimeError
 from runtime.next.runtime_bridge_io import RunStateMissing, run_index_key
+from tests._support.mission_definition import record_mission_type
+from tests._support.status_seed import start_ledger
 from tests.runtime._next_mission_scaffold import direct_on_main_meta, init_git_repo
 
 pytestmark = [pytest.mark.unit, pytest.mark.fast]
@@ -93,6 +95,12 @@ def _write_meta(repo_root: Path, slug: str, mission_id: str | None) -> None:
     (feature_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
 
 
+def _start_ledger(repo_root: Path) -> None:
+    """Start the Mission's ledger, as ``mission create`` does; it holds no run."""
+    record_mission_type(repo_root / "kitty-specs" / _SLUG, _MISSION_TYPE)
+    start_ledger(repo_root / "kitty-specs" / _SLUG)
+
+
 class _FakeEngine:
     """Recording stand-in for ``start_mission_run`` (the engine is outside the boundary)."""
 
@@ -138,6 +146,7 @@ def test_slug_collision_resolves_distinct_runs(tmp_path: Path, fake_engine: _Fak
     run_dir_a = _make_run_dir(tmp_path, "run-a")
     _write_index(tmp_path, {_SLUG: _entry("run-a", run_dir_a, mission_id=_MISSION_ID_A)})
     _write_meta(tmp_path, _SLUG, _MISSION_ID_B)
+    _start_ledger(tmp_path)
 
     ref_b = io_seam.get_or_start_run(_SLUG, tmp_path, _MISSION_TYPE)
 
@@ -185,6 +194,7 @@ def test_slug_entry_with_matching_mission_id_is_adopted_and_rekeyed(tmp_path: Pa
     run_dir = _make_run_dir(tmp_path, "run-a")
     _write_index(tmp_path, {_SLUG: _entry("run-a", run_dir, mission_id=_MISSION_ID_A)})
     _write_meta(tmp_path, _SLUG, _MISSION_ID_A)
+    _start_ledger(tmp_path)
 
     ref = io_seam.get_or_start_run(_SLUG, tmp_path, _MISSION_TYPE)
 
@@ -225,6 +235,7 @@ def test_rekey_persists_once_then_index_bytes_are_stable(tmp_path: Path, fake_en
     run_dir = _make_run_dir(tmp_path, "run-a")
     _write_index(tmp_path, {_SLUG: _entry("run-a", run_dir, mission_id=_MISSION_ID_A)})
     _write_meta(tmp_path, _SLUG, _MISSION_ID_A)
+    _start_ledger(tmp_path)
 
     io_seam.get_or_start_run(_SLUG, tmp_path, _MISSION_TYPE)
     after_first = _index_path(tmp_path).read_bytes()
@@ -501,6 +512,7 @@ def test_verified_legacy_identity_binding_resumes_original_run(tmp_path: Path, f
     _write_index(tmp_path, {_SLUG: _entry("run-legacy", run_dir, mission_id=None)})
     result = backfill_mission(tmp_path / "kitty-specs" / _SLUG)
     assert result.mission_id
+    _start_ledger(tmp_path)
     entry = _read_index(tmp_path)[_SLUG]
     entry["mission_id"] = result.mission_id
     _write_index(tmp_path, {result.mission_id: entry})

@@ -213,8 +213,9 @@ gh pr create --base main --title "Release X.Y.Z" --fill
 - [ ] `Release Readiness Check` passes for release metadata.
 - [ ] `CI Quality` passes for tests, wheel build, lockfile, and exact install,
   or has explicitly accepted non-blocking failures with issue links.
-- [ ] `Check Shared Package Drift` passes: `pyproject.toml`, `uv.lock` and the
-  release manifest agree on the shared-package ranges and locks.
+- [ ] `python scripts/release/check_shared_package_drift.py` passes: `pyproject.toml`,
+  `uv.lock`, the service pins and the release manifest agree on the shared packages.
+  No pull-request check runs it; `release.yml` does, before it publishes.
 - [ ] The PR satisfies the active repository policy; do not rely on GitHub
   workflow enforcement — the workflow files run and post check results, but
   nothing requires them to pass before merge.
@@ -251,7 +252,7 @@ git push origin vX.Y.ZaN
 
 If this release depends on a newly pinned shared package, release that upstream
 package first, verify it is installable from the distribution channel `uv.lock` resolves it
-from (today `spec-kitty-events` and `spec-kitty-tracker` still resolve from PyPI), and only then
+from (Core's release index for the Events and Charter clients), and only then
 tag the CLI.
 
 The tag push starts `Publish Release`. If that run never started, or its nightly
@@ -301,7 +302,7 @@ partial-failure runbook below instead.
 - [ ] Verify the publishing workflow result separately from branch health.
   A successful GitHub release proves publication only; it does not prove
   that `main` is green.
-- [ ] Verify CI Quality, Check Shared Package Drift, and other release evidence
+- [ ] Verify CI Quality and other release evidence
   checks on the released commit are green, or record every failing check with an
   issue link before using the release as launch-gate evidence:
   ```bash
@@ -339,9 +340,10 @@ deploy did not run or failed, or the index check or the install check failed.
    differs from its checksum file. If the release's own files differ, stop and hand the
    decision to the operator (usually: delete the broken assets, cut the next version).
 
-### Listing a new spec-kitty-events release on the index
+### Listing a new Events release on the index
 
-The release index also serves `spec-kitty-events` from its own GitHub Releases (ADR
+The release index also serves Events' generated clients (and the `spec-kitty-events` package earlier CLI
+releases need) from its own GitHub Releases (ADR
 `2026-12-15-1`, Amendment 2026-12-17). Nothing rebuilds the index when Events publishes a
 release: it is rebuilt by the next docs deploy (a docs push to `main`, a Core release, or a manual
 dispatch). To list a new Events release right away:
@@ -355,7 +357,7 @@ dispatch). To list a new Events release right away:
    ```bash
    gh release download vX.Y.Z --repo open-kitty/spec-kitty-events -p SHA256SUMS -D /tmp/events
    python3 scripts/release/build_simple_index.py check --index-url https://open-kitty.github.io/spec-kitty/simple/ \
-     --project spec-kitty-events --sums /tmp/events/SHA256SUMS --timeout 0
+     --project openkitty-events-mission-write-client --sums /tmp/events/SHA256SUMS --timeout 0
    ```
    A file whose GitHub digest differs from `SHA256SUMS` is left off the index, with a warning in
    the deploy log; hand that to the operator.

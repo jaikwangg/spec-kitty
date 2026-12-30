@@ -10,7 +10,7 @@ declared transition nor the listed step order can be what is taken.
 
 What is verified at the consumer's contract: the transition whose guards pass is
 taken; none passing and more than one passing are refused by name, with nothing
-written to the record or the run; the record (``mission-events.jsonl``) names the
+written to the record or the run; the recorded row names the
 transition taken (from step, to step, event), and a run rebuilt from it goes where
 the record says without judging the guards again; an unguarded step, and an explicit
 ``next``, advance as they did before guards existed.
@@ -28,7 +28,10 @@ from typing import Any
 
 import pytest
 
-pytestmark = [pytest.mark.integration, pytest.mark.git_repo, pytest.mark.slow, pytest.mark.timeout(600), pytest.mark.usefixtures("stubbed_events")]
+from tests._support.in_process_cli import run_cli
+from tests._support.progression import progression_rows, refused_transitions
+
+pytestmark = [pytest.mark.integration, pytest.mark.git_repo, pytest.mark.slow, pytest.mark.timeout(600), pytest.mark.usefixtures("real_events")]
 
 _CLI = [sys.executable, "-m", "specify_cli"]
 _TYPE = "settlement"
@@ -118,22 +121,20 @@ class _Mission:
         args = ["next", "--agent", "claude", "--mission", self.slug, "--json", "--result", "success"]
         if event:
             args += ["--event", event[0]]
-        proc = _run(self.repo, self.env, *args)
+        proc = run_cli(self.repo, self.env, *args)
         assert proc.returncode == expect_rc, f"{args}\nrc={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         return _json(proc.stdout)
 
     def query(self) -> dict[str, Any]:
-        proc = _run(self.repo, self.env, "next", "--mission", self.slug, "--json")
+        proc = run_cli(self.repo, self.env, "next", "--mission", self.slug, "--json")
         assert proc.returncode == 0, proc.stdout + proc.stderr
         return _json(proc.stdout)
 
-    @property
-    def record_path(self) -> Path:
-        return self.repo / "kitty-specs" / self.slug / "mission-events.jsonl"
-
     def progression(self) -> list[tuple[str, dict[str, Any]]]:
-        rows = [json.loads(line) for line in self.record_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        return [(row["type"], row["payload"]) for row in rows]
+        return progression_rows(self.repo, self.slug)
+
+    def refusals(self) -> list[dict[str, Any]]:
+        return refused_transitions(self.repo, self.slug)
 
     def journal(self) -> str:
         (run_dir,) = (self.repo / ".kittify" / "runtime" / "runs").iterdir()
@@ -183,15 +184,14 @@ def test_the_transition_whose_guards_pass_is_taken_and_recorded(tmp_path: Path) 
 
     assert mission.advance("settle")["step_id"] == "conclude"
 
-    # The record names the transition taken: the event, the step left, the step gone to.
+    # The record names the transition taken: the event, the step left, the step gone to, and its guards' outcomes.
     rows = mission.progression()
     completed = next(i for i, (t, p) in enumerate(rows) if t == "NextStepAutoCompleted" and p["step_id"] == "decide")
-    assert rows[completed - 1][0] == "DecisionInputAnswered" and rows[completed - 1][1]["answer"] == "settle"
-    assert (rows[completed + 1][0], rows[completed + 1][1]["step_id"]) == ("NextStepIssued", "conclude")
+    kind, taken = rows[completed + 1]
+    assert (kind, taken["from_step"], taken["event"], taken["step_id"]) == ("NextStepIssued", "decide", "settle", "conclude")
+    assert [(outcome["guard"], outcome["result"]) for outcome in taken["guard_outcomes"]] == [(_PASSES, "pass")]
 
-    # A run rebuilt from the committed record goes where the record says; its guards are not judged again.
-    status = subprocess.run(["git", "status", "--porcelain", "--", str(mission.record_path)], cwd=mission.repo, capture_output=True, text=True, check=True)
-    assert status.stdout == "", "the advance's record is committed"
+    # A run rebuilt from the record goes where the record says; its guards are not judged again.
     shutil.rmtree(mission.repo / ".kittify" / "runtime")
     assert mission.query()["step_id"] == "conclude"
 
@@ -203,17 +203,28 @@ def test_the_transition_whose_guards_pass_is_taken_and_recorded(tmp_path: Path) 
         pytest.param(_PASSES, _PASSES, "STEP_TRANSITION_AMBIGUOUS", id="both-pass"),
     ],
 )
-def test_a_guarded_branch_that_does_not_choose_exactly_one_is_refused_with_nothing_written(tmp_path: Path, to_revisit: str, to_conclude: str, code: str) -> None:
+def test_a_guarded_branch_that_does_not_choose_exactly_one_is_refused_and_moves_nothing(tmp_path: Path, to_revisit: str, to_conclude: str, code: str) -> None:
     mission = _create(tmp_path, to_revisit, to_conclude)
     _at_decide(mission)
-    record, journal = mission.record_path.read_text(encoding="utf-8"), mission.journal()
+    recorded, journal = mission.progression(), mission.journal()
 
     refused = mission.advance("settle", expect_rc=1)
 
     assert (refused["kind"], refused["error_code"]) == ("blocked", code), refused
     assert "'decide'" in refused["reason"] and "'revisit'" in refused["reason"] and "'conclude'" in refused["reason"]
     assert mission.journal() == journal, "the run did not advance"
-    progression_after = mission.progression()
-    progression_before = [(row["type"], row["payload"]) for row in (json.loads(line) for line in record.splitlines() if line.strip())]
-    assert progression_after == progression_before, "no progression row was recorded"
+    assert mission.progression() == recorded, "no progression row was recorded"
+    assert mission.query()["step_id"] == "decide"
+
+    # Guards that none passed are recorded with their outcomes, once; an ambiguous branch is a fault of the definition, not a verdict.
+    refusals = mission.refusals()
+    if code == "STEP_TRANSITION_AMBIGUOUS":
+        assert refusals == []
+        return
+    (refusal,) = refusals
+    assert (refusal["from_step"], refusal["event"], refusal["actor"]["actor_id"]) == ("decide", "settle", "claude")
+    assert refusal["run_id"] == recorded[0][1]["run_id"]
+    assert [(outcome["guard"], outcome["result"]) for outcome in refusal["guard_outcomes"]] == [(to_revisit, "fail"), (to_conclude, "fail")]
+    # The row moved nothing: the run is still rebuilt from the ledger to the step it stands at.
+    shutil.rmtree(mission.repo / ".kittify" / "runtime")
     assert mission.query()["step_id"] == "decide"

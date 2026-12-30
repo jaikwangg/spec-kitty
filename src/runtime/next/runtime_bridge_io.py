@@ -73,6 +73,7 @@ from runtime.next._internal_runtime import (
     RecordedHistoryDiverged,
     cache_against_record,
     defer_cache_to_record,
+    refuse_unrecorded_run,
     restore_mission_run,
     run_started_row,
     start_mission_run,
@@ -457,8 +458,6 @@ def _start_ephemeral_query_run(
     mission_slug: str,
     repo_root: Path,
     owned: OwnedCheckout | None = None,
-    *,
-    status_surface: Any = None,
 ) -> tuple[MissionRunRef, Path]:
     """Start a fresh query-only run outside the repository.
 
@@ -470,8 +469,7 @@ def _start_ephemeral_query_run(
 
     template, template_path = _recorded_run_template(mission_slug, repo_root, owned)
     mission_id = _run_mission_id(mission_slug, repo_root, owned)
-    # The caller's own status door answer, when it holds one, so a query reads the door once (#7310).
-    recorded = _record.recorded_run_rows(repo_root, mission_slug, mission_id=mission_id, owned=owned, surface=status_surface)
+    recorded = _record.recorded_run_rows(repo_root, mission_slug, mission_id=mission_id)
     run_store = Path(tempfile.mkdtemp(prefix="spec-kitty-query-run-"))
     try:
         if recorded:
@@ -588,7 +586,7 @@ def _start_new_run(
 
     template, template_path = _recorded_run_template(mission_slug, repo_root, owned)
     mission_id = _run_mission_id(mission_slug, repo_root, owned)
-    recorded = _record.recorded_run_rows(repo_root, mission_slug, mission_id=mission_id, owned=owned, for_write=True)
+    recorded = _record.recorded_run_rows(repo_root, mission_slug, mission_id=mission_id)
     if recorded:
         run_ref = restore_mission_run(
             template,
@@ -617,20 +615,21 @@ def _record_run_started(run_ref: MissionRunRef, repo_root: Path, mission_slug: s
     Raises :class:`~runtime.next.progression_record.ProgressionRecordUnwritable` when it cannot be written.
     """
     mission_id = _run_mission_id(mission_slug, repo_root, owned)
-    row = run_started_row(run_ref.run_id, run_ref.mission_key, mission_id=mission_id, mission_slug=mission_slug)
-    _record.progression_recorder(repo_root, mission_slug, run_ref.mission_key, mission_id=mission_id, owned=owned)([row])
+    row = run_started_row(run_ref.run_id, run_ref.mission_key, mission_slug=mission_slug)
+    _record.record_run_start(repo_root, mission_slug, row, mission_id=mission_id, owned=owned)
 
 
-def cache_is_behind_record(run_ref: MissionRunRef, mission_slug: str, repo_root: Path, owned: OwnedCheckout | None = None, *, surface: Any = None) -> bool:
-    """Whether this run's cache must be rebuilt from the Mission's committed record (read only; nothing is written).
+def cache_is_behind_record(run_ref: MissionRunRef, mission_slug: str, repo_root: Path, owned: OwnedCheckout | None = None) -> bool:
+    """Whether this run's cache must be rebuilt from the Mission's recorded history (read only; nothing is written).
 
     True when the record holds this run's rows and more, or when the cache's cursor
     (``state.json``) is not the one the record replays to: a query then answers from the record.
 
     Raises ``PROGRESSION_HISTORY_DIVERGED`` when cache and record disagree.
     """
-    recorded = _record.recorded_run_rows(repo_root, mission_slug, mission_id=getattr(run_ref, "mission_id", None), owned=owned, surface=surface)
+    recorded = _record.recorded_run_rows(repo_root, mission_slug, mission_id=_run_mission_id(mission_slug, repo_root, owned))
     if not recorded:
+        refuse_unrecorded_run(Path(run_ref.run_dir))
         return False
     if recorded[0][1].get("run_id") != run_ref.run_id:
         raise RecordedHistoryDiverged(f"The Mission's committed record carries run {recorded[0][1].get('run_id')}; this clone's cache holds run {run_ref.run_id}.")
@@ -638,8 +637,8 @@ def cache_is_behind_record(run_ref: MissionRunRef, mission_slug: str, repo_root:
     return cache_against_record(Path(run_ref.run_dir), recorded, template) == "rebuild"
 
 
-def _cache_deferring_to_record(run_ref: MissionRunRef, mission_slug: str, repo_root: Path, owned: OwnedCheckout | None) -> MissionRunRef:
-    """The local run, brought in line with the Mission's committed record, which is the authority.
+def follow_the_record(run_ref: MissionRunRef, mission_slug: str, repo_root: Path, owned: OwnedCheckout | None) -> bool:
+    """Bring the local run in line with the Mission's committed record, which is the authority; whether its position moved.
 
     When the record holds this run's rows and more (another clone advanced and its
     record was pulled, or an advance crashed after recording), or when ``state.json``'s
@@ -647,19 +646,18 @@ def _cache_deferring_to_record(run_ref: MissionRunRef, mission_slug: str, repo_r
     it, or it was edited), the cache is rebuilt from the record
     (:func:`~runtime.next._internal_runtime.engine.defer_cache_to_record`): a step the
     record holds completed is never completed again. A cache and record that disagree
-    raise ``PROGRESSION_HISTORY_DIVERGED``. A Mission with no record (one started
-    before the record existed) keeps its cache.
+    raise ``PROGRESSION_HISTORY_DIVERGED``, and so does a cache holding a run the record
+    does not hold at all.
     """
     mission_id = _run_mission_id(mission_slug, repo_root, owned)
-    defer_cache_to_record(
+    return defer_cache_to_record(
         run_ref,
         lambda: _recorded_run_template(mission_slug, repo_root, owned),
-        lambda: _record.recorded_run_rows(repo_root, mission_slug, mission_id=mission_id, owned=owned),
+        lambda: _record.recorded_run_rows(repo_root, mission_slug, mission_id=mission_id),
         MissionPolicySnapshot(),
         mission_slug=mission_slug,
         mission_id=mission_id,
     )
-    return run_ref
 
 
 def get_or_start_run(
@@ -669,8 +667,13 @@ def get_or_start_run(
     *,
     emitter: Any | None = None,
     owned: OwnedCheckout | None = None,
+    reports_result: bool = False,
 ) -> MissionRunRef:
     """Load existing run or start a new one, through the locked RunIndex port.
+
+    ``reports_result``: the caller reports a result for the step this clone last handed out. When the
+    Mission's record has moved past that step, the result would be taken for a step nobody did, so it
+    is refused ``MISSION_STEP_MOVED``. The local run then follows the record.
 
     Run mapping stored in .kittify/runtime/feature-runs.json, keyed by the
     canonical ``mission_id`` (``legacy-<slug>`` for a mission without one):
@@ -700,7 +703,9 @@ def get_or_start_run(
             run_ref = _run_ref_for_entry(entry, mission_slug=mission_slug, mission_id=resolved_mission_id, mission_type=mission_type, repo_root=repo_root)
             if rekeyed:
                 run_index.save_index(repo_root, index)
-            return _cache_deferring_to_record(run_ref, mission_slug, repo_root, owned)
+            if follow_the_record(run_ref, mission_slug, repo_root, owned) and reports_result:
+                raise _record.result_for_an_earlier_step(mission_slug)
+            return run_ref
 
     # Phase 2 — start a new run OUTSIDE the lock (unique run_id; slow template /
     # bootstrap I/O must not hold the lock — adversarial review C3 / NFR-002).
@@ -796,8 +801,7 @@ def read_runtime_acceptance_facts(repo_root: Path, mission_slug: str, *, mission
     reads the Mission's committed progression record instead, rebuilt in a temporary store that is removed again (the record is the
     authority; Architect ruling of 23 Dec 2026). ``None`` when neither exists.
 
-    The record is read first in either case: one that is malformed
-    (``PROGRESSION_RECORD_MALFORMED``) or holds two runs
+    The record is read first in either case: one that holds two runs
     (``PROGRESSION_HISTORY_MULTIPLE_RUNS``) proves nothing, so it raises its coded
     refusal even when this clone has a run of its own. A local cache is held to the
     record by ``next``'s rule (:func:`cache_against_record`): a cache holding rows the
@@ -830,6 +834,7 @@ def _cache_behind_record(run_dir: Path, recorded: list[tuple[str, dict[str, Any]
     for a caller holding the run directory and the recorded rows.
     """
     if not recorded:
+        refuse_unrecorded_run(run_dir)
         return False
     if recorded[0][1].get("run_id") != run_dir.name:
         raise RecordedHistoryDiverged(f"The Mission's committed record carries run {recorded[0][1].get('run_id')}; this clone's cache holds run {run_dir.name}.")

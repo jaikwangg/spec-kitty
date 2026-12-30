@@ -74,7 +74,7 @@ import dataclasses
 import logging
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -90,6 +90,7 @@ from runtime.next import runtime_bridge_decision_log as _decision_log
 from runtime.next import runtime_bridge_decision_mapping as _mapping
 from runtime.next import progression_record as _progression_record
 from runtime.next._internal_runtime import RecordedHistoryError
+from runtime.next._internal_runtime.schema import MissionRuntimeError
 from runtime.next import runtime_bridge_engine as _engine_adapter
 from runtime.next import runtime_bridge_guards as _guards
 from runtime.next import runtime_bridge_identity as _identity_seam
@@ -120,7 +121,7 @@ from specify_cli.core.governance_provider import one_consultation_per_operation
 from specify_cli.lanes.persistence import CorruptLanesError, MissingLanesError, is_execution_wedged
 from specify_cli.mission import get_mission_type
 from specify_cli.core.errors import StructuredError
-from specify_cli.status import CanonicalStatusNotFoundError, Lane
+from specify_cli.status import CanonicalStatusNotFoundError, CoreWriteCode, Lane, StatusReadRefused
 from runtime.next.decision import (
     AnalysisCurrency,
     Decision,
@@ -146,6 +147,7 @@ if TYPE_CHECKING:
 
     from runtime.next.board_status import BoardStatus
     from runtime.next.lifecycle_definition import MissionWork
+    from specify_cli.core.authority import AuthorityDecision
     from specify_cli.status import StatusReadSurface
 
 logger = logging.getLogger(__name__)
@@ -875,7 +877,7 @@ def _dn_bootstrap(
 
 
 #: Run-start failures whose own code the blocked Decision carries.
-_CODED_RUN_START_ERRORS = (MissionDefinitionError, _progression_record.ProgressionRecordUnwritable, RecordedHistoryError)
+_CODED_RUN_START_ERRORS = (MissionDefinitionError, _progression_record.ProgressionRecordUnwritable, RecordedHistoryError, StatusReadRefused)
 
 
 def _dn_start_run_and_snapshot(
@@ -900,7 +902,7 @@ def _dn_start_run_and_snapshot(
     # Get or start runtime run (before result handling so failed/blocked
     # decisions include canonical run_id, step_id, and mission_state)
     try:
-        run_ref = _io_seam.get_or_start_run(mission_slug, config_root, mission_type, emitter=emitter_for_engine, owned=owned)
+        run_ref = _io_seam.get_or_start_run(mission_slug, config_root, mission_type, emitter=emitter_for_engine, owned=owned, reports_result=True)
     except Exception as exc:
         return _mapping._materialize_decision(
             _cores.DecisionEnvelope(
@@ -1061,8 +1063,26 @@ def _dn_event_gate(ctx: DecideNextContext) -> Decision | None:
     return None
 
 
+def _record_refused_transition(ctx: DecideNextContext, exc: Exception) -> str:
+    """Record a refusal by a step's guards in the Mission's ledger; what the answer must add when that fails.
+
+    The refusal stands either way: the record only says that it happened, and why.
+    """
+    try:
+        _progression_record.record_refused_transition(ctx.repo_root, ctx.mission_slug, ctx.run_ref.run_id, exc, actor=ctx.agent, owned=ctx.owned)
+    except (StructuredError, OSError, ValueError, RuntimeError) as failure:
+        return f" The refusal itself could not be recorded: {failure}"
+    return ""
+
+
 def _advance_refused_decision(ctx: DecideNextContext, exc: Exception) -> Decision:
-    """The ``blocked`` Decision for a reported event no declared transition takes; nothing was advanced."""
+    """The ``blocked`` Decision for an advance that was refused, or whose outcome is unknown (it then says so).
+
+    A refusal by the step's guards is recorded in the Mission's ledger first (:func:`_record_refused_transition`).
+    """
+    unrecorded = _record_refused_transition(ctx, exc)
+    if getattr(exc, "error_code", None) == CoreWriteCode.MISSION_STEP_MOVED:
+        _follow_the_record_after_a_refusal(ctx)
     return _mapping._materialize_decision(
         _cores.DecisionEnvelope(
             kind=DecisionKind.blocked,
@@ -1071,7 +1091,7 @@ def _advance_refused_decision(ctx: DecideNextContext, exc: Exception) -> Decisio
             mission=ctx.mission_type,
             mission_state=ctx.current_step_id or "unknown",
             timestamp=ctx.now,
-            reason=f"{exc} The run was not advanced.",
+            reason=str(exc) if isinstance(exc, _progression_record.ProgressionOutcomeUnknown) else f"{exc} The run was not advanced.{unrecorded}",
             progress=ctx.progress,
             origin=ctx.origin,
             run_id=ctx.run_ref.run_id,
@@ -1079,6 +1099,15 @@ def _advance_refused_decision(ctx: DecideNextContext, exc: Exception) -> Decisio
             error_code=getattr(exc, "error_code", None),
         )
     )
+
+
+def _follow_the_record_after_a_refusal(ctx: DecideNextContext) -> None:
+    """Bring this clone to where the Mission stands: the refusal sends the caller there, whose next result is then for that step."""
+    try:
+        _io_seam.follow_the_record(ctx.run_ref, ctx.mission_slug, ctx.repo_root, ctx.owned)
+    except (MissionRuntimeError, StatusReadRefused, LockAcquireTimeout, OSError) as exc:
+        # The refusal stands without it; the next command makes the same comparison and reports what is wrong.
+        logger.debug("the run cache of %s was not brought in line after a refusal: %s", ctx.mission_slug, exc)
 
 
 #: What resolving the workspace of a work package to hand out may raise: a missing, corrupt or
@@ -1147,12 +1176,12 @@ def _dn_clear_block(ctx: DecideNextContext, decision: Decision) -> Decision:
     if decision.kind != DecisionKind.step:
         return decision
     try:
-        reissued = _engine_adapter.reissue_blocked_step(ctx.run_ref, ctx.agent, ctx.emitter_for_engine, _progression_recorder(ctx))
+        _engine_adapter.reissue_blocked_step(ctx.run_ref, ctx.agent, ctx.emitter_for_engine, _progression_recorder(ctx))
     except LockAcquireTimeout as exc:
         return _engine_advance_refused_decision(ctx, exc)
     except _progression_record.ProgressionRecordUnwritable as exc:
         return _advance_refused_decision(ctx, exc)
-    return dataclasses.replace(decision, progression_recorded=True) if reissued else decision
+    return decision
 
 
 def _has_reopened_work(ctx: DecideNextContext, work: MissionWork, step_ids: Iterable[str]) -> bool:
@@ -1396,7 +1425,7 @@ def _announce(notice: str | None) -> None:
         print(notice, file=sys.stderr)
 
 
-def _dn_step_authority_gate(ctx: DecideNextContext, plan: Any) -> tuple[Decision | None, list[dict[str, object]] | None]:
+def _dn_step_authority_gate(ctx: DecideNextContext, plan: Any) -> tuple[Decision | None, AuthorityDecision | None]:
     """Decide the authority the issued step's ``role`` requires before ``plan`` leaves it (FR-017; ADR-0097 decision 1).
 
     A step's role is the kind of authority its decisions require, the move to the next step
@@ -1404,7 +1433,7 @@ def _dn_step_authority_gate(ctx: DecideNextContext, plan: Any) -> tuple[Decision
     (``specify_cli.core.authority``), never by a profile, role pin or the step's name. A
     refusal (``AUTHORITY_NOT_HELD``, only a registered resolver produces it) is a ``blocked``
     Decision with nothing written. An admitted decision is announced on stderr and returned
-    for the Decision's ``authority``. No plan, a plan that stays in the step, or a step that
+    for the row the advance records and the Decision's ``authority``. No plan, a plan that stays in the step, or a step that
     declares no role: nothing is decided.
     """
     from specify_cli.core import authority
@@ -1415,12 +1444,11 @@ def _dn_step_authority_gate(ctx: DecideNextContext, plan: Any) -> tuple[Decision
     if requirement is None:
         return None, None
     try:
-        decisions = authority.decide_all([requirement], ctx.agent, ctx.repo_root)
+        (decision,) = authority.decide_all([requirement], ctx.agent, ctx.repo_root)
     except authority.AuthorityNotHeld as refusal:
         return _advance_refused_decision(ctx, refusal), None
-    for decision in decisions:
-        _announce(decision.line())
-    return None, [decision.to_output() for decision in decisions]
+    _announce(decision.line())
+    return None, decision
 
 
 def _dn_governance_gate(ctx: DecideNextContext, plan: Any) -> tuple[Decision | None, str | None, dict[str, str] | None]:
@@ -1519,15 +1547,10 @@ def _engine_advance_refused_decision(ctx: DecideNextContext, exc: Exception) -> 
     )
 
 
-def _progression_recorder(ctx: DecideNextContext) -> _progression_record.ProgressionRecorderCall:
-    """The recorder of this Mission's committed progression record (Architect ruling of 23 Dec 2026)."""
-    return _progression_record.progression_recorder(
-        ctx.repo_root,
-        ctx.mission_slug,
-        ctx.mission_type,
-        mission_id=ctx.run_ref.mission_id,
-        owned=ctx.owned,
-    )
+def _progression_recorder(ctx: DecideNextContext, authority: Mapping[str, str] | None = None) -> _progression_record.ProgressionRecorderCall:
+    """The recorder of this Mission's progression in its ledger; ``authority`` is what the step left was left under."""
+    run_dir = Path(ctx.run_ref.run_dir)
+    return _progression_record.progression_recorder(ctx.repo_root, ctx.mission_slug, run_dir, actor=ctx.agent, owned=ctx.owned, authority=authority)
 
 
 def _dn_advance_engine(
@@ -1612,7 +1635,7 @@ def _dn_decision_materialize(ctx: DecideNextContext) -> Decision:
     if refused is not None:
         return refused
     _announce(notice)
-    refused, authority_record = _dn_step_authority_gate(ctx, preview_plan)
+    refused, authority = _dn_step_authority_gate(ctx, preview_plan)
     if refused is not None:
         return refused
 
@@ -1625,7 +1648,7 @@ def _dn_decision_materialize(ctx: DecideNextContext) -> Decision:
     # (FR-009/FR-010/FR-011): the gate raises before the completion write, and a
     # refused or engine-rejected advance discards the buffer, flushing nothing.
     buffer = _retrospective_seam._BufferingRuntimeEmitter()
-    record = _progression_recorder(ctx)
+    record = _progression_recorder(ctx, authority.record if authority is not None else None)
     try:
         runtime_decision = _dn_advance_engine(
             ctx,
@@ -1701,9 +1724,7 @@ def _dn_decision_materialize(ctx: DecideNextContext) -> Decision:
         _name_resume_command(decision, ctx, _ctx_work(ctx))
     # #8455: the gap announced on stderr, machine-readable in the JSON result.
     decision.governance_gap = gap
-    decision.authority = authority_record
-    if record.recorded:
-        decision.progression_recorded = True
+    decision.authority = [authority.to_output()] if authority is not None else None
     return decision
 
 

@@ -19,12 +19,14 @@ Forbidden patterns enforced here:
 from __future__ import annotations
 
 from runtime.next._internal_runtime.engine import (
+    GuardVerdict,
     MissionRunRef,
     ProgressionRecorder,
     RecordedHistoryDiverged,
     RecordedHistoryError,
     cache_against_record,
     defer_cache_to_record,
+    refuse_unrecorded_run,
     next_step,
     restore_mission_run,
     run_started_row,
@@ -41,11 +43,13 @@ __all__ = [
     "MissionRunRef",
     "NextDecision",
     "NullEmitter",
+    "GuardVerdict",
     "ProgressionRecorder",
     "RecordedHistoryDiverged",
     "RecordedHistoryError",
     "cache_against_record",
     "defer_cache_to_record",
+    "refuse_unrecorded_run",
     "next_step",
     "restore_mission_run",
     "run_started_row",

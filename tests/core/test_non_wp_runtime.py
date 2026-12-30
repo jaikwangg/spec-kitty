@@ -12,7 +12,9 @@ from runtime.next._internal_runtime import next_step
 from runtime.next.runtime_bridge import get_or_start_run
 from specify_cli import app
 from specify_cli.acceptance import collect_feature_summary
+from tests._support.events_services import new_mission_id
 from tests._support.mission_definition import pinned_as, record_mission_type
+from tests._support.status_seed import start_ledger
 from tests.next.test_plan_composition_cli import _scaffold_mission
 from tests.runtime._next_mission_scaffold import recorded_walk
 
@@ -165,20 +167,21 @@ def test_plan_without_indexed_runtime_is_judged_by_its_committed_record(tmp_path
 
 
 @pytest.mark.parametrize("complete", [True, False], ids=["cache-reaches-end", "cache-short-of-end"])
-def test_a_run_the_record_holds_no_start_of_is_judged_by_its_cache(tmp_path: Path, complete: bool) -> None:
-    """#8497's documented limit: a run started before the record existed has no recorded
-    MissionRunStarted and continues from its local cache. accept judges it by that cache, as
-    next does; the cache is held to the record only once the record holds the run."""
-    from spec_kitty_events.mission_next import MISSION_NEXT_EVENT_TYPES
+def test_a_run_the_record_does_not_hold_is_refused_whatever_its_cache_says(tmp_path: Path, complete: bool) -> None:
+    """A cache is no evidence of a run the ledger does not hold: accept refuses by name, as next does."""
+    from specify_cli.acceptance import AcceptanceError
 
     root, mission_dir, slug = _plan(tmp_path, complete=complete)
-    log = mission_dir / "mission-events.jsonl"
-    kept = [line for line in log.read_text(encoding="utf-8").splitlines() if json.loads(line).get("type") not in MISSION_NEXT_EVENT_TYPES]
-    log.write_text("".join(f"{line}\n" for line in kept), encoding="utf-8")
-    _commit_all(root, "a record from before progression was recorded")
-    summary = collect_feature_summary(root, slug, mutate_matrix=False)
-    assert summary.ok is complete, summary.to_dict()
-    assert any("has not reached its definition's end" in issue for issue in summary.activity_issues) is not complete
+    # The Mission's id now names a ledger that holds no run, while its run cache stays.
+    meta_path, runs_path = mission_dir / "meta.json", root / ".kittify" / "runtime" / "feature-runs.json"
+    old = json.loads(meta_path.read_text(encoding="utf-8"))["mission_id"]
+    new = new_mission_id()
+    for path in (meta_path, runs_path):
+        path.write_text(path.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+    start_ledger(mission_dir)
+    _commit(root)
+    with pytest.raises(AcceptanceError, match="PROGRESSION_HISTORY_DIVERGED"):
+        collect_feature_summary(root, slug, mutate_matrix=False)
 
 
 def test_retyped_metadata_cannot_borrow_plan_runtime_acceptance(tmp_path: Path) -> None:

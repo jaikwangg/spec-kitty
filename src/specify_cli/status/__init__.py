@@ -224,7 +224,6 @@ from .wp_status_metadata import (
 # The canonical renderer of a ``StatusEvent`` as its ``WPStatusChanged`` payload
 # (#6449): the mission-state dry-run builds the payload through the contract model
 # instead of hand-shaping a second dict.
-from .wire_payload import build_status_event_payload
 from .wp_review import (
     review_override_of,
     resolve_snapshot_review,
@@ -494,6 +493,7 @@ from specify_cli.status.guards import (
 # of Mission rows (record_mission_event, mission_history below).
 from specify_cli.status.mission_rows import MissionRowRefused, MissionRowType
 from specify_cli.status.read_client import CoreReadCode, StatusReadRefused
+from specify_cli.status.write_client import CoreWriteCode, StatusWriteRefused
 
 
 def ledger_write_seam(repo_root: Path) -> "EventsWriteClient":
@@ -543,6 +543,21 @@ def record_mission_event(
 
     event_id: str = _record_mission_event(feature_dir, repo_root, event_type, payload, actor=actor, at=at, idempotency_key=idempotency_key)
     return event_id
+
+
+def record_mission_events(
+    feature_dir: Path,
+    repo_root: Path,
+    events: "Sequence[tuple[MissionRowType, Mapping[str, Any]]]",
+    *,
+    actor: str,
+    idempotency_key: str | None = None,
+    expected_previous_event_id: str | None = None,
+) -> None:
+    """Write Mission-level rows as one ordered group, all or nothing (:func:`.mission_rows.record_mission_events`)."""
+    from .mission_rows import record_mission_events as _record_mission_events
+
+    _record_mission_events(feature_dir, repo_root, events, actor=actor, idempotency_key=idempotency_key, expected_previous_event_id=expected_previous_event_id)
 
 
 def mission_history(repo_root: Path, mission_id: str, event_types: "Sequence[MissionRowType]" = (), *, order: str = "asc", limit: int | None = None) -> "History":
@@ -603,11 +618,14 @@ __all__ = [
     "created_missions",
     "mission_history",
     "record_mission_event",
+    "record_mission_events",
     "mission_home",
     "require_mission_ledger",
     "require_project_activation",
     "MissionRowRefused",
     "CoreReadCode",
+    "CoreWriteCode",
+    "StatusWriteRefused",
     "StatusReadRefused",
     "work_package_row_definition",
     # Transition actions (Charter ADR-0096): the executor's public face for consolidation.
@@ -747,7 +765,6 @@ __all__ = [
     "WPView",
     "reconstruct_wp_view",
     "resolved_group_from_state",
-    "build_status_event_payload",
     "review_override_of",
     "read_event_stream",
     "OwnedFilesDeclaration",
