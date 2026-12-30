@@ -11,8 +11,8 @@ The cache answers a repeated read without a process, and only when the answer
 cannot have changed:
 
 * **Opt-in scope.** Nothing is cached outside :func:`git_read_cache_scope`.
-  A command opens one scope for its run; every other command keeps spawning git
-  exactly as before.
+  The CLI's root callback opens one scope per invocation, so every command that
+  runs through it is covered; a direct caller of a library function is not.
 * **Declared dependencies, validated on every lookup.** Each cached read names
   the git metadata its answer is a function of (:class:`Depends`): one ref, the
   checkout's ``HEAD``, the repository config, or all of it. An entry stores a
@@ -306,7 +306,8 @@ def _locate(cwd: Path) -> _Repo | None:
     if _redirects(None):
         return None
     try:
-        start = Path(os.path.abspath(cwd))
+        # The physical directory, as git sees it: a symlink into another repository must not be keyed by the one that holds the link.
+        start = Path(os.path.realpath(cwd))
     except (OSError, ValueError):
         return None
     for directory in (start, *start.parents):

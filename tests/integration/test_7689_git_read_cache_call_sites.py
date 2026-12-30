@@ -1,7 +1,7 @@
 """Each git read routed through the run-scoped read cache sees the mutation that changes its answer (#7689).
 
-``spec-kitty consolidate`` runs inside one :func:`kernel.git.read_cache.git_read_cache_scope`.
-For every read it now caches, these tests prime the cache, perform the mutation consolidate (or an
+Every ``spec-kitty`` command runs inside one :func:`kernel.git.read_cache.git_read_cache_scope`.
+For every read it caches, these tests prime the cache, perform the mutation a command (or an
 outside process) can make between two reads, and require the cached call site to return what git
 itself says afterwards. Each test also checks that the repeat before the mutation spawned no git
 process, so a call site that silently stops caching goes red too.
@@ -18,7 +18,7 @@ from unittest import mock
 
 import pytest
 
-from kernel.git.read_cache import git_read_cache_scope
+from kernel.git.read_cache import git_read_cache_active, git_read_cache_scope
 from kernel.git.remote import configured_remotes
 from mission_runtime.lifecycle_phase import _target_ref_exists
 from specify_cli.consolidation.rollback import _live_tip
@@ -30,6 +30,7 @@ from specify_cli.decisions.fork import _coordination_ref_resolves
 from specify_cli.git.protection_policy import _remote_default_branch
 from specify_cli.git.ref_advance import advance_branch_ref, worktrees_with_branch_checked_out
 from specify_cli.lanes.consolidation import _git_common_dir, _git_config_get, _set_local_git_config
+from specify_cli.services.launcher import service_layout
 from tests._support.git_spawns import GitSpawns, count_git_spawns
 
 pytestmark = [pytest.mark.integration, pytest.mark.git_repo, pytest.mark.non_sandbox]
@@ -118,6 +119,36 @@ def test_current_branch_follows_a_checkout(repo: Path, spawns: GitSpawns) -> Non
         assert get_current_branch(repo) is None
 
 
+@pytest.mark.parametrize(
+    ("read", "answer"),
+    [
+        (get_current_branch, "main"),
+        (_repo_supports_transactions, True),
+        (lambda repo: _local_branch_exists(repo, "side"), True),
+        (lambda repo: _target_ref_exists(repo, "side"), True),
+        (lambda repo: _live_tip(repo, "side") is not None, True),
+        (lambda repo: _git_config_get(repo, "core.bare"), "false"),
+        (_origin_head_branch, "trunk"),
+        (_remote_default_branch, "trunk"),  # the protected-branch check reads it twice, so that one failure cannot let a commit through
+    ],
+    ids=["current-branch", "supports-transactions", "local-branch", "target-ref", "live-tip", "config", "origin-head", "remote-default-branch"],
+)
+def test_a_failed_git_is_asked_again(repo: Path, read: Callable[[Path], object], answer: object) -> None:
+    """One failed git must not decide the rest of the command."""
+
+    def failing(argv: list[str], *, check: bool = False, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if check:
+            raise subprocess.CalledProcessError(128, argv)
+        return subprocess.CompletedProcess(argv, 128, "", "fatal: transient")
+
+    _git(repo, "update-ref", "refs/remotes/origin/trunk", "HEAD")
+    _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+    with git_read_cache_scope():
+        with mock.patch("subprocess.run", failing):
+            assert not read(repo)
+        assert read(repo) == answer
+
+
 def test_origin_head_follows_set_head(repo: Path, spawns: GitSpawns) -> None:
     _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     _git(repo, "update-ref", "refs/remotes/origin/side", "side")
@@ -162,6 +193,49 @@ def test_ref_advance_worktree_listing_follows_a_checkout_switch(repo: Path, tmp_
         assert worktrees_with_branch_checked_out(repo, "side") == []
         _git(repo, "worktree", "remove", "--force", str(linked))
         assert worktrees_with_branch_checked_out(repo, "side") == []
+
+
+def test_a_ref_update_keeps_the_checkout_listing_and_a_moved_main_checkout_does_not(repo: Path, spawns: GitSpawns, tmp_path: Path) -> None:
+    """The listing's readers use paths and branches only, so new commits and branches leave it valid."""
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", "-q", str(linked), "side")
+    with git_read_cache_scope():
+        assert worktrees_with_branch_checked_out(repo, "side") == [linked.resolve()]
+        assert service_layout(linked).root == repo.resolve()
+        _git(repo, "branch", "another")
+        _git(repo, "commit", "-q", "--allow-empty", "-m", "two")
+        before = spawns.count
+        assert worktrees_with_branch_checked_out(repo, "side") == [linked.resolve()]
+        assert service_layout(linked).root == repo.resolve()
+        assert spawns.count == before
+
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        _git(repo, "config", "core.worktree", str(elsewhere))
+        listed = _git(linked, "worktree", "list", "--porcelain").splitlines()[0].removeprefix("worktree ")
+        assert service_layout(linked).root == Path(listed).resolve()
+        assert spawns.count > before + 2  # the read asked git again
+
+
+def test_every_cli_command_runs_inside_one_read_cache_scope(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The root callback opens the scope for the command body and it ends with the invocation."""
+    from typer.testing import CliRunner
+
+    from specify_cli import app
+    from specify_cli.cli.commands import service
+
+    seen: list[bool] = []
+
+    def body_root() -> Path:
+        seen.append(git_read_cache_active())
+        return repo
+
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(service, "_repo_root", body_root)
+    result = CliRunner().invoke(app, ["service", "status", "--json"])
+    assert result.exit_code == 0, result.output
+    assert seen and all(seen)
+    assert not git_read_cache_active()
 
 
 def test_merge_driver_config_read_follows_a_config_write(repo: Path, spawns: GitSpawns) -> None:
