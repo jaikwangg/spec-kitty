@@ -284,11 +284,10 @@ the moves that send work back for rework, `for_review -> in_progress` (#6514),
 | Writer | `review_ref` it records |
 |---|---|
 | `spec-kitty agent status emit --to in_progress` | the caller's `--review-ref <ref>`, or the `reference` of the structured `--review-result-json` outcome (#7080), or none when forced; an unforced request with neither is refused |
-| `spec-kitty agent tasks move-task --to in_progress` | the supplied review-feedback file on the `approved` reopen, or the structured review result's `reference`, or none; without a pointer the command forces the move |
+| `spec-kitty agent tasks move-task --to in_progress` | the supplied review-feedback file on the `approved` reopen, or the structured review result's `reference`, or none when forced; an unforced move the guard asks a pointer of is refused, and the refusal says how to continue (#8742) |
 | `spec-kitty agent action implement` (implementer of record or `--force --note` withdrawal) | none |
 
-With a `--review-feedback-file`, the `approved` reopen is force-free unless the caller explicitly
-passed `--force` (the reopen is still not a rejected verdict and mints no rejection review
+With a `--review-feedback-file`, the `approved` reopen needs no force (the reopen is still not a rejected verdict and mints no rejection review
 cycle). The implementer projection (`status/review_roles.py`) counts whoever forces a rewind that
 cites no review as an implementer, never as a reviewer giving a verdict. It reads `force-override`,
 the marker earlier development builds recorded there, the same way. That projection does not refuse
@@ -298,8 +297,7 @@ counts as implementing.
 The generic doors (`agent status emit`, the batch and coordination
 shells) get the derivation from `status/transition_pipeline.py::prepare_transition`, the
 validation/event-build function they all go through; `move-task` keeps its own copy in
-`build_transition_plan`, because its force decision needs the pointer before the request
-exists. The derivation applies to every exit that carries a structured review result, not
+`build_transition_plan`, because it needs the pointer before the request exists. The derivation applies to every exit that carries a structured review result, not
 only this edge, and it fills an **absent** pointer only: a caller's `--review-ref` is
 recorded unchanged, a pointer that disagrees with `review_result.reference` is refused by
 the consistency guard on an unforced move (a forced move skips that guard, as before), and

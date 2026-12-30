@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from specify_cli.consolidation.approved_bound import FEEDBACK_FILE_HINT, move_back_command
 from specify_cli.consolidation.canceled_attestation import ATTEST_FLAG, ATTEST_REASON_FLAG
 from specify_cli.consolidation.reconciliation_claim_types import _GAP_ABSENT, CanceledDependencyContent, MissingApprovedContent, RevertedTargetChange
 from specify_cli.consolidation.reconciliation_other_mission import OtherMissionStatusChange
@@ -118,13 +119,13 @@ def other_mission_status_recovery(change: OtherMissionStatusChange, rerun: str, 
     wp = wp_ids[-1] if wp_ids else "<WP>"
     return (
         f"approved lane {lane_id} ({', '.join(wp_ids)}) carries this change, so it comes back with the lane on every re-run: "
-        f"undo it on the lane and have {wp} reviewed again: (1) `spec-kitty agent tasks move-task {wp} --to in_progress --mission {mission}`, "
+        f"undo it on the lane and have {wp} reviewed again: (1) `{move_back_command(wp, mission)}`, "
         f'(2) `spec-kitty agent action implement {wp} --mission {mission} --agent <agent>` (its "Workspace:" line names the lane checkout), '
         f"(3) in that checkout run {_undo_commands(change, _lane_branch(change, lane_id))}, "
         f"(4) `spec-kitty agent tasks move-task {wp} --to for_review --mission {mission} --agent <agent>` "
         f"and have an independent reviewer approve {wp} again{others}, "
         + (f"(5) `{_clear_record(change)}` (clears this rolled-back attempt's record, so the re-run starts fresh), (6) " if clear_record else "(5) ")
-        + f"`{rerun}`"
+        + f"`{rerun}`. {FEEDBACK_FILE_HINT}"
     )
 
 
