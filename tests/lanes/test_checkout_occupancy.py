@@ -8,6 +8,7 @@ reads the repo-root-lane implement refusal path composes -- see
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -15,12 +16,14 @@ from typing import Any
 
 import pytest
 
+from specify_cli.coordination.operator_act import record_discontinuation
 from specify_cli.lanes.checkout_occupancy import dirty_paths, in_progress_wps_in_write_checkout
 from specify_cli.lanes.compute import PLANNING_LANE_ID
-from specify_cli.lanes.implement_support import _claim_dirty_paths, _owned_status_prefixes
+from specify_cli.lanes.implement_support import WriteCheckoutOccupiedError, _claim_dirty_paths, _owned_status_prefixes
 from specify_cli.lanes.models import ExecutionLane, LanesManifest
 from specify_cli.lanes.persistence import write_lanes_json
 from specify_cli.status import CoreReadCode, StatusReadRefused
+from specify_cli.status.actor import build_system_actor
 from specify_cli.status.ledger_services import bound_seams
 from tests._support.default_ledger import use_empty_services
 from tests.lane_test_utils import derive_mission_id
@@ -132,6 +135,19 @@ def test_finds_in_progress_wp_of_a_single_branch_mission(tmp_path: Path) -> None
     occupied = in_progress_wps_in_write_checkout(repo, repo)
 
     assert occupied == [("occ-mission-a", "WP01")]
+
+
+def test_work_an_operator_discontinued_does_not_hold_the_checkout(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write_single_branch_meta(repo, "occ-mission-a")
+    _write_repo_root_lane(repo, "occ-mission-a", "WP01")
+    write_wp(repo, "occ-mission-a", "in_progress", "WP01")
+
+    feature_dir, operator = repo / "kitty-specs" / "occ-mission-a", build_system_actor("operator")
+    record_discontinuation(repo_root=repo, feature_dir=feature_dir, mission_slug="occ-mission-a", wp_id="WP01", reason="not needed", actor=operator)
+
+    assert in_progress_wps_in_write_checkout(repo, repo) == []
 
 
 def test_excludes_the_callers_own_wp(tmp_path: Path) -> None:
@@ -627,3 +643,16 @@ def test_a_mission_whose_status_cannot_be_read_blocks_the_checkout(tmp_path: Pat
 
     with bound_seams(refuse, refuse), pytest.raises(StatusReadRefused):
         in_progress_wps_in_write_checkout(repo, repo)
+
+
+def test_a_mission_whose_definition_cannot_be_read_blocks_the_checkout(tmp_path: Path) -> None:
+    """Only the recorded definition says which states mean an agent is working, so the scan refuses without it."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _in_progress_occupant(repo, "occ-damaged")
+    definition = repo / "kitty-specs" / "occ-damaged" / "mission-type"
+    shutil.rmtree(definition)
+
+    with pytest.raises(WriteCheckoutOccupiedError, match="occ-damaged.*cannot be read") as refusal:
+        in_progress_wps_in_write_checkout(repo, repo)
+    assert str(definition) in str(refusal.value)

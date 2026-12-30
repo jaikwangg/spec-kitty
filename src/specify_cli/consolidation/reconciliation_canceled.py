@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from specify_cli.consolidation.canceled_attestation import OVERRIDABLE_REASONS, attestation_stamps
+from specify_cli.status import WorkStates
+from specify_cli.consolidation.canceled_attestation import OVERRIDABLE_REASONS
 from specify_cli.consolidation.git_probes import GitProbeError, commit_parents, commits_in_range, first_parent_commits_in_range
 from specify_cli.consolidation.reconciliation_claim_types import CanceledDependencyContent
 from specify_cli.consolidation.reconciliation_kernel import (
@@ -42,6 +43,7 @@ from specify_cli.consolidation.wp_attribution import (
     Unattributable,
     UnattributableReason,
     canceled_spine_content,
+    first_governed_open_stamp,
     lacks_lane_head_stamps,
     lane_never_started,
     lane_own_commits,
@@ -52,6 +54,8 @@ from specify_cli.lanes.compute import is_planning_lane, lane_fully_canceled
 from specify_cli.lanes.lane_tip import read_tip, tip_ref
 from specify_cli.policy.lane_tip_recorder import lane_tip_recorder_active
 from specify_cli.lanes.models import ExecutionLane, LanesManifest
+from specify_cli.lanes.single_branch_landing import is_commit_to_target_meta
+from specify_cli.mission_metadata import load_meta_or_empty
 
 
 def _mixed_lanes(
@@ -116,6 +120,20 @@ def _mixed_lane_unattributable_refusal(lane_id: str, wp_id: str, outcome: Unattr
     return f"mixed lane {lane_id}: canceled {wp_id} cannot be attributed — {outcome.detail}. {_mixed_lane_recovery(outcome.reason, wp_id)}."
 
 
+def _excluded_content_on_target_refusal(lane_id: str, target_branch: str, content: frozenset[CanceledPathState]) -> str:
+    """Refusal for excluded work a commit-to-target Mission already wrote on its target.
+
+    No rollback can take it off again: it was on the target before this run, so it is refused at the claim.
+    """
+    wp_id = min(entry.wp_id for entry in content)
+    paths = ", ".join(sorted(entry.path if entry.canceled_state is not None else f"{entry.path} (deleted)" for entry in content))
+    return (
+        f"lane {lane_id}: {wp_id} is kept out of the landing, and its work is still on {target_branch}, the branch this Mission commits to: {paths}. "
+        f"Recovery: if it is {wp_id}'s work, revert it on {target_branch}, {_RECOVERY_TAIL}. If someone else made those commits while {wp_id} "
+        f"was being worked on, or the work is superseded, check that by hand, then {_attest_tail(wp_id)}."
+    )
+
+
 @dataclass(frozen=True)
 class _MixedLaneResolution:
     """Outcome of :func:`_resolve_mixed_lanes`: the claim's mixed-lane fields, plus each lane's attributed canceled commits.
@@ -177,7 +195,7 @@ def _resolve_mixed_lanes(
     be computed without it.
 
     FR-012: an operator attestation
-    (:func:`~specify_cli.consolidation.canceled_attestation.attestation_stamps`)
+    (:meth:`_ClaimEventLog.attested`)
     adds its own ``lane_head`` stamp as a closed-world anchor for its lane (lane
     commits up to the attestation are exempt; a later straggler is still
     refused), and an attested WP's overridable Unattributable reason falls back
@@ -204,11 +222,12 @@ def _resolve_mixed_lanes(
         wp_id = next(wp for wp in sorted(lane.wp_ids) if wp in excluded_canceled_wp_ids)
         return _MixedLaneResolution(refusal=_mixed_lane_unattributable_refusal(lane.lane_id, wp_id, event_log.unreadable(lane.lane_id, wp_id)))
 
-    stamps = attestation_stamps(events)
+    stamps = event_log.attested()
     scope = _MixedLaneScope(
         repo_root=repo_root,
         lanes_manifest=lanes_manifest,
         events=events,
+        states=event_log.states(),
         stamps=stamps,
         excluded_canceled_wp_ids=excluded_canceled_wp_ids,
         coord_base_ref=coord_base_ref,
@@ -217,6 +236,7 @@ def _resolve_mixed_lanes(
         is_bookkeeping=functools.partial(_is_bookkeeping, mission_slug=lanes_manifest.mission_slug, planning_prefix=planning_prefix),
         canceled_lane_commits=canceled_lane_commits,
         frozen_tips=frozen_tips,
+        on_target=bool(is_commit_to_target_meta(load_meta_or_empty(feature_dir))),
     )
     canceled_content: set[CanceledPathState] = set()
     refusals: list[str] = []
@@ -239,6 +259,7 @@ class _MixedLaneScope:
     repo_root: Path
     lanes_manifest: LanesManifest
     events: Sequence[Any]
+    states: WorkStates
     stamps: Mapping[str, str | None]
     excluded_canceled_wp_ids: frozenset[str]
     coord_base_ref: str
@@ -248,6 +269,20 @@ class _MixedLaneScope:
     canceled_lane_commits: frozenset[str]
     #: FR-015: a ``--resume``'s frozen dependency-lane tips (``None``: the live read).
     frozen_tips: Mapping[str, str] | None
+    #: The Mission commits straight to its target, so its lane's work is on the target already.
+    on_target: bool
+
+    def lane_range(self, lane: ExecutionLane) -> tuple[str, str]:
+        """``(base, branch)`` of *lane*'s own commits.
+
+        #5100: a protected ``single_branch`` lane reads its authored window ``fork_point..mission_branch``
+        (same source as the collectors). A commit-to-target lane has no fork point: its work starts where its
+        first governed work opened; with no such stamp its windows are unattributable whatever the base.
+        """
+        if self.sb_window and is_planning_lane(lane):
+            return self.sb_window
+        base = first_governed_open_stamp(self.events, frozenset(lane.wp_ids), self.states) if self.on_target else None
+        return base or self.coord_base_ref, _lane_branch_for(self.lanes_manifest, lane.lane_id)
 
 
 def _resolve_mixed_lane(scope: _MixedLaneScope, lane: ExecutionLane) -> tuple[set[CanceledPathState], list[str], frozenset[str]]:
@@ -257,11 +292,7 @@ def _resolve_mixed_lane(scope: _MixedLaneScope, lane: ExecutionLane) -> tuple[se
     whole-lane behaviour and adds no refusal. Only an ``Attributed`` canceled WP adds its commits to
     the third item (the lane window check's tier-2 exemption, operator ruling 2026-11-09).
     """
-    # #5100: a protected single_branch repo-root lane reads its authored
-    # window ``fork_point..mission_branch`` (same source as the collectors).
-    lane_base, branch = (
-        scope.sb_window if scope.sb_window and is_planning_lane(lane) else (scope.coord_base_ref, _lane_branch_for(scope.lanes_manifest, lane.lane_id))
-    )
+    lane_base, branch = scope.lane_range(lane)
     lane_canceled = sorted(wp for wp in lane.wp_ids if wp in scope.excluded_canceled_wp_ids)
     attestation_anchors = [stamp for wp in lane_canceled if (stamp := scope.stamps.get(wp))]
     anchors = [
@@ -277,6 +308,7 @@ def _resolve_mixed_lane(scope: _MixedLaneScope, lane: ExecutionLane) -> tuple[se
         outcome: AttributionOutcome = resolve_canceled_wp(
             scope.repo_root,
             events=scope.events,
+            states=scope.states,
             lane_id=lane.lane_id,
             lane_wp_ids=lane.wp_ids,
             canceled_wp_id=wp_id,
@@ -287,8 +319,13 @@ def _resolve_mixed_lane(scope: _MixedLaneScope, lane: ExecutionLane) -> tuple[se
             never_exempt_commits=scope.canceled_lane_commits,
         )
         if isinstance(outcome, Attributed):
-            content |= outcome.canceled_content
             attributed |= outcome.commits
+            if scope.on_target and outcome.canceled_content:
+                if wp_id in scope.stamps:
+                    continue  # The branch is shared with others, so a window cannot say who wrote what: the operator checked.
+                refusals.append(_excluded_content_on_target_refusal(lane.lane_id, scope.lanes_manifest.target_branch, outcome.canceled_content))
+                continue
+            content |= outcome.canceled_content
         elif wp_id in scope.stamps and outcome.reason in OVERRIDABLE_REASONS:
             continue  # FR-012: operator-attested — pre-change whole-lane behaviour for this WP.
         else:
@@ -544,12 +581,12 @@ def _unstamped_carried_refusal(
         lane_id, carrier_ids = next(iter(carried.items()))
         wp_id = wps_by_lane[lane_id][0]
         return _carried_unattributable_refusal(lane_id, wp_id, carrier_ids, event_log.unreadable(lane_id, wp_id))
-    liftable = frozenset(attestation_stamps(events)) if UnattributableReason.NO_STAMP in OVERRIDABLE_REASONS else frozenset()
+    liftable = frozenset(event_log.attested()) if UnattributableReason.NO_STAMP in OVERRIDABLE_REASONS else frozenset()
     refusals = [
         _carried_unattributable_refusal(lane_id, wp_id, carrier_ids, Unattributable.for_reason(UnattributableReason.NO_STAMP, lane_id, wp_id))
         for lane_id, carrier_ids in carried.items()
         for wp_id in wps_by_lane[lane_id]
-        if wp_id not in liftable and lacks_lane_head_stamps(events, wp_id)
+        if wp_id not in liftable and lacks_lane_head_stamps(events, wp_id, event_log.states())
     ]
     return _join_refusals(refusals) if refusals else None
 
@@ -704,7 +741,7 @@ def _missing_canceled_branch_refusal(
     if events is None:
         detail = event_log.unreadable(lane.lane_id, lane.wp_ids[0]).detail
         return _UnreadableCanceledLane(lane.lane_id, branch, detail)
-    if not lane_never_started(events, lane.wp_ids):
+    if not lane_never_started(events, lane.wp_ids, event_log.states()):
         return _UnreadableCanceledLane(lane.lane_id, branch)
     if read_tip(repo_root, branch) is not None:
         return _UnreadableCanceledLane(lane.lane_id, branch)

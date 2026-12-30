@@ -534,12 +534,14 @@ class CurrentWpState:
     no role, so collision detection downstream is best-effort).
 
     An unseeded WP (no events / absent from the snapshot) yields
-    ``CurrentWpState(Lane.GENESIS, None, None)``.
+    ``CurrentWpState(Lane.GENESIS, None, None)``. ``discontinued`` says an operator
+    discontinued the WP, so nobody starts or resumes its work.
     """
 
     lane: Lane
     actor: str | None
     role: str | None
+    discontinued: bool = False
 
 
 @dataclass(frozen=True)
@@ -835,12 +837,17 @@ class InnerStateChanged:
     actor: ActorField
     delta: WPInnerStateDelta
     kind: str = "annotation"
+    #: What the annotation is a record of, in Core's own vocabulary (an operator's act and its
+    #: ``lane_head``), and the authority it was made under. Recorded and served as written; neither
+    #: changes a slot or a state.
+    policy_metadata: Mapping[str, Any] | None = None
+    authority: Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "actor", decode_actor(self.actor))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        row: dict[str, Any] = {
             "event_id": self.event_id,
             "kind": self.kind,
             "wp_id": self.wp_id,
@@ -848,6 +855,11 @@ class InnerStateChanged:
             "actor": self.actor,
             "delta": self.delta.to_dict(),
         }
+        if self.policy_metadata is not None:
+            row["policy_metadata"] = dict(self.policy_metadata)
+        if self.authority is not None:
+            row["authority"] = dict(self.authority)
+        return row
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> InnerStateChanged:
@@ -874,6 +886,8 @@ class InnerStateChanged:
             # a scalar is ``str``-coerced (guards the models.py corruption trap).
             actor=decode_actor(data["actor"]),
             delta=WPInnerStateDelta.from_dict(delta_raw),
+            policy_metadata=data.get("policy_metadata"),
+            authority=data.get("authority"),
         )
 
 

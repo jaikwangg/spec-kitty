@@ -31,10 +31,14 @@ from typing import Any, cast
 import pytest
 
 from kernel.git.listing import merge_tree
+from tests._support.operator_acts import attestation
+from tests._support.standing import FOUNDATION_ACCEPTING
+from tests._support.standing import foundation_work_states
+from tests._support.standing import served_row
 from specify_cli.consolidation.approved_bound import approval_stamp, move_back_command
 from specify_cli.lanes.incorporate import SiblingStamp, _MissionStatus, _read_status
 from specify_cli.lanes.models import ExecutionLane, LanesManifest
-from specify_cli.status import read_status_events, resolve_status_read
+from specify_cli.status import InnerStateChanged, read_status_events, resolve_status_read
 from tests.terminus.canceled_dependency_support import ACTOR, LANE_A, LANE_B, _approve, _commit_in
 from tests.terminus.conftest import CoordMission, git_rev, run_terminus
 from tests.terminus.conftest import _git as git
@@ -138,7 +142,7 @@ def build_route(tmp_path: Path, *, conflict: bool, send_back: bool = True) -> Ro
         _send_back(mission, "WP02")
     lane_a_branch = mission.lane_branch("WP01")
     lane_b_branch = mission.lane_branch("WP02")
-    stamp = approval_stamp(_events(mission), "WP01")
+    stamp = approval_stamp(_events(mission), "WP01", FOUNDATION_ACCEPTING)
     assert stamp == stamp_commit, "fixture: WP01's newest approval stamp is its rework commit"
     assert _rev(mission.repo, lane_a_branch) != stamp, "fixture: lane-a's live tip is past its approval stamp"
     conflicted = merge_tree(mission.repo, lane_b_branch, stamp).conflicted
@@ -300,17 +304,16 @@ def test_planning_lane_is_refused(tmp_path: Path) -> None:
         computed_from="unit",
     )
     with pytest.raises(IncorporateRefused) as caught:
-        _resolve_sibling_stamp(tmp_path, "m-01M7WW0Z", manifest, own_lane_id=LANE_B, sibling_lane_id="lane-planning", status=_MissionStatus([], {}), wp_id="WP02")
+        _resolve_sibling_stamp(tmp_path, "m-01M7WW0Z", manifest, own_lane_id=LANE_B, sibling_lane_id="lane-planning", status=_status_of([], []), wp_id="WP02")
     assert caught.value.code is IncorporateCode.PLANNING_LANE
 
 
 @pytest.mark.parametrize("lane", ["planned", "approved", "done", "for_review", "in_review"])
 def test_only_a_claimed_or_in_progress_wp_may_incorporate(lane: str) -> None:
     from specify_cli.lanes.incorporate import IncorporateCode, IncorporateRefused, _check_wp_may_incorporate
-    from specify_cli.status import Lane
 
     with pytest.raises(IncorporateRefused) as caught:
-        _check_wp_may_incorporate(Lane(lane), "WP02", "m-01M7WW0Z")
+        _check_wp_may_incorporate(served_row(lane), foundation_work_states(), "WP02", "m-01M7WW0Z")
     assert caught.value.code is IncorporateCode.WP_NOT_SENT_BACK
     if lane == "planned":
         assert "nothing to resolve yet" in caught.value.message
@@ -319,7 +322,7 @@ def test_only_a_claimed_or_in_progress_wp_may_incorporate(lane: str) -> None:
     if lane == "done":
         assert "--force --note" in caught.value.message
     for allowed in ("claimed", "in_progress"):
-        _check_wp_may_incorporate(Lane(allowed), "WP02", "m-01M7WW0Z")
+        _check_wp_may_incorporate(served_row(allowed), foundation_work_states(), "WP02", "m-01M7WW0Z")
 
 
 # --- In-process coverage (review cycle 1, item 4): real git, no subprocess CLI ----------------------
@@ -478,9 +481,8 @@ def test_newest_stamp_and_stamp_on_branch(tmp_path: Path) -> None:
 def test_the_planned_claim_line_carries_the_agent() -> None:
     """#5604 review fold F2: ``implement`` refuses to start a work package without ``--agent``, so the printed line carries it."""
     from specify_cli.lanes.incorporate import IncorporateCode, _check_wp_may_incorporate
-    from specify_cli.status import Lane
 
-    message = _refused(lambda: _check_wp_may_incorporate(Lane.PLANNED, "WP02", "m-01M7WW0Z"), IncorporateCode.WP_NOT_SENT_BACK)
+    message = _refused(lambda: _check_wp_may_incorporate(served_row("planned"), foundation_work_states(), "WP02", "m-01M7WW0Z"), IncorporateCode.WP_NOT_SENT_BACK)
     assert message.endswith("Claim it first: spec-kitty agent action implement WP02 --mission m-01M7WW0Z --agent <agent>"), message
 
 
@@ -495,9 +497,8 @@ def test_the_rerun_line_carries_the_agent() -> None:
 
 def test_check_wp_refuses_other_lanes() -> None:
     from specify_cli.lanes.incorporate import IncorporateCode, _check_wp_may_incorporate
-    from specify_cli.status import Lane
 
-    message = _refused(lambda: _check_wp_may_incorporate(Lane.CANCELED, "WP02", "m"), IncorporateCode.WP_NOT_SENT_BACK)
+    message = _refused(lambda: _check_wp_may_incorporate(served_row("canceled"), foundation_work_states(), "WP02", "m"), IncorporateCode.WP_NOT_SENT_BACK)
     assert "only a claimed or in-progress" in message
 
 
@@ -548,7 +549,7 @@ def test_prepare_incorporation_in_process(tmp_path: Path, monkeypatch: pytest.Mo
     manifest = persistence.read_lanes_json(mission.feature_dir)
     assert manifest is not None
     assert "no approved work package" in _refused(
-        lambda: _resolve_sibling_stamp(repo, slug, manifest, own_lane_id=LANE_B, sibling_lane_id=LANE_A, status=_MissionStatus([], {}), wp_id="WP02"),
+        lambda: _resolve_sibling_stamp(repo, slug, manifest, own_lane_id=LANE_B, sibling_lane_id=LANE_A, status=_status_of([], []), wp_id="WP02"),
         IncorporateCode.NO_APPROVAL_STAMP,
     )
 
@@ -651,7 +652,7 @@ def test_canceled_content_under_the_stamp_is_refused(tmp_path: Path, monkeypatch
         tmp_path, canceled_changes=(PlantedChange("src/pkg/canceled.py", "CANCELED = True\n"),), survivor_reapproved=True, mid8="01M7WW8A"
     )
     events = _events(mission)
-    stamp = approval_stamp(events, "WP01")
+    stamp = approval_stamp(events, "WP01", FOUNDATION_ACCEPTING)
     assert stamp is not None
 
     message = _refused(
@@ -707,7 +708,7 @@ def test_canceled_wp_without_commits_does_not_refuse(tmp_path: Path) -> None:
         wp_id="WP77",
     )
 
-    assert sibling.stamp == approval_stamp(events, "WP01")
+    assert sibling.stamp == approval_stamp(events, "WP01", FOUNDATION_ACCEPTING)
 
 
 # --- Review cycle 2: canceled content is judged by the one window authority (wp_attribution) ---------
@@ -717,9 +718,9 @@ _MIXED_MISSION_BRANCH = "kitty/mission-m-01M7WW0Z"
 _REVIEWER = "independent-reviewer"
 
 
-def _status_of(events: list[Any]) -> _MissionStatus:
+def _status_of(events: list[Any], annotations: list[InnerStateChanged]) -> _MissionStatus:
     """The status the read service serves for *events*: each work package stands where its last move put it."""
-    return _MissionStatus(events, {event.wp_id: {"lane": str(event.to_lane)} for event in events})
+    return _MissionStatus(events, {event.wp_id: served_row(str(event.to_lane)) for event in events}, FOUNDATION_ACCEPTING, foundation_work_states(), annotations)
 
 
 class _MixedLane:
@@ -737,6 +738,7 @@ class _MixedLane:
         git(self.repo, "branch", _MIXED_MISSION_BRANCH)
         git(self.repo, "checkout", "-q", "-b", self.branch)
         self.events: list[object] = []
+        self.annotations: list[InnerStateChanged] = []
 
     def head(self) -> str:
         return git_rev(self.repo, "HEAD")
@@ -763,6 +765,10 @@ class _MixedLane:
         }
         data.update(extra)
         self.events.append(StatusEvent.from_dict(data))
+
+    def attest(self, wp_id: str) -> None:
+        """An operator's canceled-superseded attestation, recorded now, at the lane's head."""
+        self.annotations.append(attestation(wp_id, event_id=f"01M7WW0Z{len(self.events) + 1:018d}", lane_head=self.head()))
 
     def claim(self, wp_id: str) -> None:
         self.move(wp_id, "planned", "claimed")
@@ -794,7 +800,7 @@ class _MixedLane:
             computed_from="unit",
         )
         return _resolve_sibling_stamp(
-            self.repo, _MIXED_SLUG, manifest, own_lane_id="lane-own", sibling_lane_id=LANE_A, status=_status_of(self.events), wp_id="WP77"
+            self.repo, _MIXED_SLUG, manifest, own_lane_id="lane-own", sibling_lane_id=LANE_A, status=_status_of(self.events, self.annotations), wp_id="WP77"
         )
 
 
@@ -839,7 +845,7 @@ def test_a_non_overridable_reason_stays_refused_with_an_attestation(tmp_path: Pa
     from specify_cli.lanes.incorporate import IncorporateCode
 
     lane, _w1 = _review_window_overlap(tmp_path)
-    _attest(lane, "WP02")
+    lane.attest("WP02")
     git(lane.repo, "branch", "-D", _MIXED_MISSION_BRANCH)
 
     message = _refused(lane.resolve, IncorporateCode.CANCELED_CONTENT_UNDER_STAMP)
@@ -849,38 +855,14 @@ def test_a_non_overridable_reason_stays_refused_with_an_attestation(tmp_path: Pa
     assert "an attestation cannot lift it" in message, message
 
 
-def _attest(lane: _MixedLane, wp_id: str) -> None:
-    from specify_cli.consolidation.canceled_attestation import ATTESTATION_KEY, CANCELED_SUPERSEDED
-    from specify_cli.status_lanes import OPERATOR_REASON_SOURCE
-
-    lane.move(
-        wp_id,
-        "canceled",
-        "canceled",
-        reason="operator: WP02 authored nothing",
-        reason_source=OPERATOR_REASON_SOURCE,
-        policy_metadata={"lane_head": lane.head(), ATTESTATION_KEY: CANCELED_SUPERSEDED},
-    )
-
-
 def test_attested_contested_canceled_wp_does_not_refuse(tmp_path: Path) -> None:
     """An operator's canceled-superseded attestation lifts an overridable refusal, as it does in ``consolidate`` (FR-012)."""
-    from specify_cli.consolidation.canceled_attestation import ATTESTATION_KEY, CANCELED_SUPERSEDED
-    from specify_cli.status_lanes import OPERATOR_REASON_SOURCE
-
     lane, _w1 = _review_window_overlap(tmp_path)
-    lane.move(
-        "WP02",
-        "canceled",
-        "canceled",
-        reason="operator: WP02 authored nothing",
-        reason_source=OPERATOR_REASON_SOURCE,
-        policy_metadata={"lane_head": lane.head(), ATTESTATION_KEY: CANCELED_SUPERSEDED},
-    )
+    lane.attest("WP02")
 
     sibling = lane.resolve()
 
-    assert sibling.stamp == approval_stamp(lane.events, "WP01")
+    assert sibling.stamp == approval_stamp(lane.events, "WP01", FOUNDATION_ACCEPTING)
 
 
 def test_canceled_wp_canceled_before_the_sibling_worked_does_not_refuse(tmp_path: Path) -> None:
@@ -1038,5 +1020,5 @@ def test_canceled_window_without_lane_heads_holds_every_merge(tmp_path: Path) ->
     lane.move("WP02", "planned", "claimed", policy_metadata=None)
     lane.move("WP02", "claimed", "canceled", policy_metadata=None)
 
-    assert merges_in_canceled_windows(lane.repo, lane.events, ["WP02"], ["m1", "m2"]) == {"m1": "WP02", "m2": "WP02"}
-    assert merges_in_canceled_windows(lane.repo, lane.events, [], ["m1"]) == {}
+    assert merges_in_canceled_windows(lane.repo, lane.events, ["WP02"], ["m1", "m2"], states=foundation_work_states()) == {"m1": "WP02", "m2": "WP02"}
+    assert merges_in_canceled_windows(lane.repo, lane.events, [], ["m1"], states=foundation_work_states()) == {}

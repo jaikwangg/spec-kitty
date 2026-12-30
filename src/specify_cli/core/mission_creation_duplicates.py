@@ -60,7 +60,7 @@ def _prior_mission_is_abandoned(
     """Classify a same-key prior mission as abandoned (#4033 research.md D-2).
 
     Abandoned = discarded (``meta["discarded_at"]`` stamped by
-    ``mission close --discard``), OR canceled (every recorded work package sits in the
+    ``mission close --discard``), OR cancelled by an operator, OR canceled (every recorded work package sits in the
     ``CANCELED`` lane), OR genesis / no lifecycle progress -- the status
     event log carries zero work-package transitions AND the spec was never
     committed to git, i.e. the prior mission was never actually worked, so a
@@ -86,18 +86,21 @@ def _prior_mission_is_abandoned(
     """
     from specify_cli.core import mission_creation as _mc
 
-    from specify_cli.status import Lane, StoreError, materialize_snapshot
+    from specify_cli.status import StoreError, cancelled_mission_refusal, ends_unlanded, materialize_snapshot, recorded_standing
 
     if meta is not None and meta.get("discarded_at"):
         return True  # `mission close --discard` stamped the mission: explicitly abandoned
 
     try:
+        if cancelled_mission_refusal(feature_dir) is not None:
+            return True
         snapshot = materialize_snapshot(feature_dir)
     except StoreError:
         return False
 
-    wp_lanes = {wp_id: wp_state.get("lane") for wp_id, wp_state in snapshot.work_packages.items()}
-    verdict = is_abandoned(wp_lanes=wp_lanes, canceled_lane=Lane.CANCELED.value, event_count=snapshot.event_count, spec_tracked=None)
+    standings = [recorded_standing(row) for row in snapshot.work_packages.values()]
+    all_given_up = bool(standings) and all(standing is not None and ends_unlanded(standing) for standing in standings)
+    verdict = is_abandoned(all_given_up=all_given_up, event_count=snapshot.event_count, spec_tracked=None)
     if verdict is None:
         # genesis candidate: the spec's git tracking decides, probed only now.
         spec_tracked = _mc._path_is_tracked_by_git(repo_root, feature_dir / "spec.md")
@@ -109,8 +112,7 @@ def _prior_mission_is_abandoned(
             and protected_mint_applies()
         )
         verdict = is_abandoned(
-            wp_lanes=wp_lanes,
-            canceled_lane=Lane.CANCELED.value,
+            all_given_up=all_given_up,
             event_count=snapshot.event_count,
             spec_tracked=spec_tracked,
             mission_branch_live=branch_live,

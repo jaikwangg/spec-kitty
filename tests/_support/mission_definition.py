@@ -44,9 +44,9 @@ if TYPE_CHECKING:
     from runtime.next.lifecycle_definition import RecordedLifecycle
 
 #: The Open Packs release the vendored definitions were copied from.
-OPEN_PACKS_RELEASE = "v0.6.0"
+OPEN_PACKS_RELEASE = "v0.7.0"
 #: The commit :data:`OPEN_PACKS_RELEASE` names.
-OPEN_PACKS_SHA = "5f5e353734e1043a4ea75cfff3c30487c3bb44df"
+OPEN_PACKS_SHA = "cbff59814dbc7cf802ced43aad3039815357fea9"
 #: The vendored packs, one directory per pack, in Open Packs' own layout.
 PINNED_PACKS = Path(__file__).resolve().parent / "fixtures" / "open_packs" / OPEN_PACKS_SHA / "packs"
 #: The pack each pinned Mission Type is taken from, at :data:`OPEN_PACKS_RELEASE`.
@@ -137,9 +137,11 @@ __all__ = [
     "PINNED_PACK_OF",
     "SPECIMEN_MISSION_TYPE",
     "SPECIMEN_PACK_ROOT",
+    "SWAPPED_NAMES",
     "pinned_as",
     "pinned_definitions",
     "record_mission_type",
+    "record_renamed",
     "record_without_lifecycle",
     "record_without_path_conventions",
     "strip_lifecycle",
@@ -292,6 +294,55 @@ def record_with_edges(feature_dir: Path, *edges: tuple[str, str]) -> None:
             if state["id"] in {source for source, _target in edges}:
                 state.pop("terminal", None)
         path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        record_mission_type(feature_dir, source=definition)
+
+
+def record_dependency_states(feature_dir: Path, *satisfied_by: str) -> None:
+    """Record the software-dev that :func:`ensure_recorded_lifecycle` records, its ``dependency-ready`` guard naming only *satisfied_by*."""
+    with tempfile.TemporaryDirectory(prefix="definition-") as staging:
+        definition = Path(staging) / "software-dev"
+        shutil.copytree(_definition_without_evidence_guards("software-dev"), definition)
+        (path,) = (definition / "lifecycles").glob("*.lifecycle.yaml")
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for transition in data["transitions"]:
+            for entry in transition.get("guard", ()):
+                if entry["ref"] == "dependency-ready":
+                    entry["config"] = {"satisfied_by": list(satisfied_by)}
+        path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        record_mission_type(feature_dir, source=definition)
+
+
+#: Foundation states under one another's names: what is accepted is called ``blocked``, what landed ``approved``,
+#: what is kept out of the landing ``done``, and what is on hold ``canceled``. Core still limits a lifecycle to its
+#: own state names, so a permutation is the furthest a name can be from what the state means.
+SWAPPED_NAMES: Mapping[str, str] = {"approved": "blocked", "done": "approved", "canceled": "done", "blocked": "canceled"}
+
+
+def record_renamed(feature_dir: Path, names: Mapping[str, str] = SWAPPED_NAMES, *, declares_exclusion: bool = True, evidence_guards: bool = False) -> None:
+    """Record the software-dev that :func:`ensure_recorded_lifecycle` records, its lifecycle states renamed by ``names``.
+
+    The declarations stay on the states they are about: only the names move, in the lifecycle, its guards'
+    configuration and the steps that refer to it. Without ``declares_exclusion`` no state says
+    ``incorporation: excluded``, as in a definition older than the field. With ``evidence_guards`` the
+    pinned definition's :data:`EVIDENCE_GUARDS` stay.
+    """
+
+    def renamed(value: object) -> object:
+        if isinstance(value, dict):
+            return {key: renamed(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [renamed(item) for item in value]
+        return names.get(value, value) if isinstance(value, str) else value
+
+    with tempfile.TemporaryDirectory(prefix="definition-") as staging:
+        definition = Path(staging) / "software-dev"
+        shutil.copytree(pinned_definitions() / "software-dev" if evidence_guards else _definition_without_evidence_guards("software-dev"), definition)
+        for path in (*(definition / "lifecycles").glob("*.lifecycle.yaml"), definition / "software-dev.mission-type.yaml"):
+            data = renamed(yaml.safe_load(path.read_text(encoding="utf-8")))
+            assert isinstance(data, dict)
+            for state in () if declares_exclusion else data.get("states", ()):
+                state.pop("incorporation", None)
+            path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
         record_mission_type(feature_dir, source=definition)
 
 

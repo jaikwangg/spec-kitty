@@ -17,6 +17,9 @@ from pathlib import Path
 import pytest
 
 from kernel.clock import now_utc_iso
+from tests._support.standing import FOUNDATION_ACCEPTING
+from tests._support.standing import foundation_work_states
+from tests._support.standing import served_row
 from specify_cli.consolidation import reconciliation as rec
 from specify_cli.consolidation.git_probes import GitProbeError
 from specify_cli.lanes.models import ExecutionLane, LanesManifest
@@ -43,7 +46,7 @@ _MANIFEST = LanesManifest(
     computed_at=now_utc_iso(),
     computed_from="presence-base-test",
 )
-_APPROVED = {"WP01": {"lane": "approved"}}
+_APPROVED = {"WP01": served_row("approved")}
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -84,7 +87,16 @@ def repo(tmp_path: Path) -> dict[str, str | Path]:
 
 def _scope(repo: dict[str, str | Path], *, stamp: str | None, canceled: frozenset[str] = frozenset(), carried: bool = True) -> rec._PresenceScope:
     root = Path(repo["root"])
-    scope = rec._presence_scope(root, _MANIFEST, frozenset(), base=str(repo["c0"]), coord_base_ref=str(repo["m2"]), events=None)
+    scope = rec._presence_scope(
+        root,
+        _MANIFEST,
+        frozenset(),
+        base=str(repo["c0"]),
+        coord_base_ref=str(repo["m2"]),
+        events=None,
+        accepting=FOUNDATION_ACCEPTING,
+        states=foundation_work_states(),
+    )
     return rec._PresenceScope(
         base=scope.base,
         carried=scope.carried if carried else None,
@@ -117,13 +129,31 @@ def test_presence_spine_refuses_to_fall_back_when_the_mission_branch_range_is_un
 
 
 def test_unreadable_mission_branch_range_refuses_the_claim_only_when_an_approved_code_lane_needs_it(repo: dict[str, str | Path]) -> None:
-    unreadable = rec._presence_scope(Path(repo["root"]), _MANIFEST, frozenset(), base=str(repo["c0"]), coord_base_ref="no-such-branch", events=None)
+    unreadable = rec._presence_scope(
+        Path(repo["root"]),
+        _MANIFEST,
+        frozenset(),
+        base=str(repo["c0"]),
+        coord_base_ref="no-such-branch",
+        events=None,
+        accepting=FOUNDATION_ACCEPTING,
+        states=foundation_work_states(),
+    )
     assert unreadable.carried is None, "an unreadable range is None, never an empty set"
-    assert rec._presence_scope(Path(repo["root"]), _MANIFEST, frozenset(), base=str(repo["c0"]), coord_base_ref=str(repo["m2"]), events=None).carried
+    assert rec._presence_scope(
+        Path(repo["root"]),
+        _MANIFEST,
+        frozenset(),
+        base=str(repo["c0"]),
+        coord_base_ref=str(repo["m2"]),
+        events=None,
+        accepting=FOUNDATION_ACCEPTING,
+        states=foundation_work_states(),
+    ).carried
 
     refusal = rec._presence_range_unreadable_refusal(_MANIFEST, _APPROVED, unreadable, "no-such-branch")
     assert refusal is not None and "no-such-branch" in refusal and "Recovery: restore or repair that branch" in refusal
-    not_approved = {"WP01": {"lane": "planned"}}
+    not_approved = {"WP01": served_row("planned")}
     assert rec._presence_range_unreadable_refusal(_MANIFEST, not_approved, unreadable, "no-such-branch") is None, "no approved code lane: nothing to measure"
     readable = _scope(repo, stamp=None)
     assert readable.carried is not None
@@ -202,7 +232,7 @@ def test_a_landed_lane_with_no_readable_base_refuses_the_claim(repo: dict[str, s
     root = Path(repo["root"])
     refusal = rec._unmeasurable_landing_refusal(root, _MANIFEST, _APPROVED, frozenset(), _landed_scope(repo, stamp=None))
     assert refusal is not None and "lane-a" in refusal and str(repo["lane_branch"]) in refusal
-    assert rec._unmeasurable_landing_refusal(root, _MANIFEST, {"WP01": {"lane": "planned"}}, frozenset(), _landed_scope(repo, stamp=None)) is None
+    assert rec._unmeasurable_landing_refusal(root, _MANIFEST, {"WP01": served_row("planned")}, frozenset(), _landed_scope(repo, stamp=None)) is None
     assert rec._unmeasurable_landing_refusal(root, _MANIFEST, _APPROVED, frozenset(), _landed_scope(repo, stamp=str(repo["m1"]))) is None
     canceled = frozenset({"WP01"})
     assert rec._unmeasurable_landing_refusal(root, _MANIFEST, _APPROVED, canceled, _landed_scope(repo, stamp=None)) is None

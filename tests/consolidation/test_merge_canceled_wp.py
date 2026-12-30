@@ -8,14 +8,14 @@ excludes canceled-with-provenance WPs from BOTH per-WP derivations
 (``executor.py``'s ``all_wp_ids`` AND the independent per-lane loop in
 ``done_bookkeeping._record_merged_wps_done_for_merge``), skips a lane branch only
 when EVERY WP in it is canceled, and routes the merge gates' dependency/evidence
-acceptability through the single ``is_acceptable_ending`` authority.
+acceptability through the single ``is_finished`` authority.
 
 ``test_merge_excludes_canceled_wps_and_lands_survivor`` is the SC-001 proof: it
 drives the REAL ``_run_lane_based_consolidation`` against an on-disk coordination-topology
 git repository (the #2945 shape — a WP canceled mid-mission AFTER finalize, its
 lane branch existing for a mixed lane and absent for a fully-canceled lane). It
 leaves the done-bookkeeping seam UNMOCKED (``_record_merged_wps_done_for_merge``
-/ ``_mark_wp_merged_done`` / ``_assert_merged_wps_reached_done`` all real) so the
+/ ``_mark_wp_merged_done`` / ``_assert_merged_wps_landed`` all real) so the
 exclusion is observed end-to-end, never through an isolated seam call. All
 in-diff assertions read the committed coordination ref; there is no post-merge
 manual observation.
@@ -328,7 +328,7 @@ def _merge_external_mocks() -> Iterator[dict[str, MagicMock]]:
     Deliberately LEFT REAL (the #2945 seam under test): the lane-skip decision in
     ``_phase_merge_lanes``, the ``all_wp_ids`` filter, and the whole
     done-bookkeeping trio (``_record_merged_wps_done_for_merge`` /
-    ``_mark_wp_merged_done`` / ``_assert_merged_wps_reached_done``). The real
+    ``_mark_wp_merged_done`` / ``_assert_merged_wps_landed``). The real
     ``consolidate_lane_into_mission`` / ``integrate_mission_into_target`` run real
     ``git merge`` so the survivor genuinely lands on the target branch.
     """
@@ -530,7 +530,7 @@ def test_merge_gates_do_not_strand_survivor_on_canceled_provenance_dep(
 ) -> None:
     """#2945 / FR-009: a survivor depending on a canceled-WITH-provenance WP is
     NOT stranded by the merge dependency/evidence gates — routed through
-    ``is_acceptable_ending``, an operator-authored cancellation counts as an
+    ``is_finished``, an operator-authored cancellation counts as an
     acceptable ending, so the gates PASS."""
     repo, feature_dir = _seed_flat_mission_with_canceled_dep(tmp_path, reason_source="operator")
 

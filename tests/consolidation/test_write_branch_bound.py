@@ -7,6 +7,7 @@ real SHAs as stamps.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import subprocess
 import time
@@ -15,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._support.standing import FOUNDATION_ACCEPTING
+from tests._support.standing import foundation_work_states
 from specify_cli.consolidation import write_branch_bound
 from specify_cli.consolidation.approved_bound import BoundRefusal, BoundRefusalCode, check_lane
 from specify_cli.consolidation.wp_attribution import GapEntry, lane_exempt_commits
@@ -97,9 +100,11 @@ class _Repo:
             lane_id=_LANE,
             branch=_BRANCH,
             approved_wp_ids=approved,
+            accepting=FOUNDATION_ACCEPTING,
             claim_base="base",
             anchors=anchors,
             is_bookkeeping=_is_bookkeeping,
+            states=foundation_work_states(),
         )
 
 
@@ -155,9 +160,11 @@ def test_commit_between_two_approvals_refuses_naming_the_preceding_work_package(
         lane_id=_LANE,
         branch=_BRANCH,
         approved_wp_ids=("WP01", "WP02"),
+        accepting=FOUNDATION_ACCEPTING,
         claim_base="base",
         anchors=(),
         is_bookkeeping=_is_bookkeeping,
+        states=foundation_work_states(),
     )
 
     assert [(r.code, r.wp_ids, r.commits, r.path) for r in refusals] == [(BoundRefusalCode.LANE_MOVED_AFTER_APPROVAL, ("WP01",), (between,), "src/between.py")]
@@ -169,6 +176,9 @@ def test_commit_between_two_approvals_refuses_naming_the_preceding_work_package(
     assert "was committed after WP01's approval" in text
     assert f"spec-kitty agent tasks move-task WP01 --to in_progress --mission {_SLUG}" in text
     assert "spec-kitty upgrade" in text
+    # A new approval does not land work that is kept out: the recovery says to take it out first.
+    kept_out = render_write_branch_refusals([dataclasses.replace(refusals[0], kept_out=("WP09", "discontinued"))], _SLUG)
+    assert "WP09's work is kept out of the landing (discontinued)" in kept_out and "revert it there" in kept_out
 
 
 def test_commit_before_the_first_claim_names_the_first_approval_after_it(repo: _Repo) -> None:
@@ -181,9 +191,11 @@ def test_commit_before_the_first_claim_names_the_first_approval_after_it(repo: _
         lane_id=_LANE,
         branch=_BRANCH,
         approved_wp_ids=("WP01",),
+        accepting=FOUNDATION_ACCEPTING,
         claim_base="base",
         anchors=(),
         is_bookkeeping=_is_bookkeeping,
+        states=foundation_work_states(),
     )
 
     assert [(r.wp_ids, r.commits) for r in refusals] == [(("WP01",), (early,))]
@@ -326,15 +338,16 @@ def test_tier_one_refusal_renders_through_the_lane_text(repo: _Repo) -> None:
         lane_id=_LANE,
         branch=_BRANCH,
         approved_wp_ids=("WP01",),
+        accepting=FOUNDATION_ACCEPTING,
         claim_base="base",
         anchors=(),
         is_bookkeeping=_is_bookkeeping,
+        states=foundation_work_states(),
     )
 
     text = render_write_branch_refusals(refusals, _SLUG)
 
     assert cs.refusal_codes(text) == ("APPROVAL_STAMP_MISSING",)
-    assert "--attest-approved-reviewed WP01" in text
 
 
 @pytest.mark.timing
@@ -355,9 +368,11 @@ def test_bound_cost_10wp_200_commits(repo: _Repo) -> None:
         lane_id=_LANE,
         branch=_BRANCH,
         approved_wp_ids=approved,
+        accepting=FOUNDATION_ACCEPTING,
         claim_base="base",
         anchors=(),
         is_bookkeeping=_is_bookkeeping,
+        states=foundation_work_states(),
     )
     elapsed = time.perf_counter() - started
 
@@ -370,7 +385,7 @@ def test_bound_cost_10wp_200_commits(repo: _Repo) -> None:
 
 def _lane_windows_of(repo: _Repo, approved: tuple[str, ...]) -> tuple[ApprovalWindow, ...]:
     on_lane, is_ancestor = bind_lane_predicates(repo.root, repo.head)
-    classes = classify_windows(repo.events, approved, on_lane=on_lane, is_ancestor=is_ancestor)
+    classes = classify_windows(repo.events, approved, on_lane=on_lane, is_ancestor=is_ancestor, states=foundation_work_states())
     stamps = {wp_id: next(e.policy_metadata[LANE_HEAD_KEY] for e in reversed(repo.events) if e.wp_id == wp_id and e.to_lane == Lane.APPROVED) for wp_id in approved}
     windows: tuple[ApprovalWindow, ...] = lane_windows(classes, stamps)
     return windows
@@ -385,6 +400,7 @@ def _check_lane_windows(
         lane_id="lane-a",
         branch=_BRANCH,
         approved_wp_ids=approved,
+        accepting=FOUNDATION_ACCEPTING,
         claim_base="base",
         exemption_anchors=anchors,
         windows=_lane_windows_of(repo, approved),
@@ -424,7 +440,7 @@ def test_classify_windows_gap_and_open(repo: _Repo) -> None:
     repo.claim("WP02")
     on_lane, is_ancestor = bind_lane_predicates(repo.root, repo.head)
 
-    classes = classify_windows(repo.events, ("WP01", "WP02"), on_lane=on_lane, is_ancestor=is_ancestor)
+    classes = classify_windows(repo.events, ("WP01", "WP02"), on_lane=on_lane, is_ancestor=is_ancestor, states=foundation_work_states())
 
     assert classes == {"WP01": WindowOpen(opened_at), "WP02": WindowGap(WindowGapReason.NOT_RECORDED)}
     assert list(classes) == ["WP01", "WP02"]
@@ -528,6 +544,7 @@ def test_check_lane_windows_without_windows_runs_tier_one_only(repo: _Repo) -> N
         lane_id="lane-a",
         branch=_BRANCH,
         approved_wp_ids=("WP01",),
+        accepting=FOUNDATION_ACCEPTING,
         claim_base="base",
         exemption_anchors=(),
         windows=(),
@@ -551,6 +568,7 @@ def test_check_lane_exempt_keyword_matches_computed_exempt(repo: _Repo) -> None:
             lane_id="lane-a",
             branch=_BRANCH,
             approved_wp_ids=("WP01",),
+            accepting=FOUNDATION_ACCEPTING,
             claim_base="base",
             anchors=(anchored,),
             is_bookkeeping=_is_bookkeeping,
@@ -576,10 +594,12 @@ def _check_windows(repo: _Repo, approved: tuple[str, ...] = ("WP01", "WP02")) ->
         lane_id=_LANE,
         branch=_BRANCH,
         approved_wp_ids=approved,
+        accepting=FOUNDATION_ACCEPTING,
         claim_base="base",
         anchors=(),
         is_bookkeeping=_is_bookkeeping,
         tip=repo.head,
+        states=foundation_work_states(),
     )
     return found
 
@@ -607,9 +627,9 @@ def test_approval_windows_without_classes_is_todays_derivation(repo: _Repo) -> N
     first_open, _abandoned, _second_open = _rewound(repo)
     stamps = _stamps(repo, ("WP01",))
 
-    windows = write_branch_bound.approval_windows(repo.events, stamps, classes=None)
+    windows = write_branch_bound.approval_windows(repo.events, stamps, classes=None, states=foundation_work_states())
 
-    assert windows == write_branch_bound.approval_windows(repo.events, stamps)
+    assert windows == write_branch_bound.approval_windows(repo.events, stamps, states=foundation_work_states())
     assert windows == (ApprovalWindow("WP01", first_open, stamps["WP01"]),)
 
 
@@ -618,9 +638,9 @@ def test_approval_windows_reads_recorded_open_after_rewind(repo: _Repo) -> None:
     first_open, _abandoned, second_open = _rewound(repo)
     stamps = _stamps(repo, ("WP01",))
     on_lane, is_ancestor = bind_lane_predicates(repo.root, repo.head)
-    classes = classify_windows(repo.events, ("WP01",), on_lane=on_lane, is_ancestor=is_ancestor)
+    classes = classify_windows(repo.events, ("WP01",), on_lane=on_lane, is_ancestor=is_ancestor, states=foundation_work_states())
 
-    (window,) = write_branch_bound.approval_windows(repo.events, stamps, classes=classes)
+    (window,) = write_branch_bound.approval_windows(repo.events, stamps, classes=classes, states=foundation_work_states())
 
     assert classes == {"WP01": WindowOpen(second_open)}
     assert window.open_stamp == second_open != first_open
@@ -631,7 +651,7 @@ def test_approval_windows_gap_keeps_the_first_claim_derivation(repo: _Repo) -> N
     stamps = _stamps(repo, ("WP01",))
     gap: dict[str, WindowOpen | WindowGap] = {"WP01": WindowGap(WindowGapReason.NOT_RECORDED)}
 
-    (window,) = write_branch_bound.approval_windows(repo.events, stamps, classes=gap)
+    (window,) = write_branch_bound.approval_windows(repo.events, stamps, classes=gap, states=foundation_work_states())
 
     assert window.open_stamp == first_open
 
@@ -669,9 +689,11 @@ def test_check_write_branch_wrapper_unchanged(repo: _Repo) -> None:
         lane_id=_LANE,
         branch=_BRANCH,
         approved_wp_ids=("WP01",),
+        accepting=FOUNDATION_ACCEPTING,
         claim_base="base",
         anchors=(),
         is_bookkeeping=_is_bookkeeping,
+        states=foundation_work_states(),
     )
 
     assert wrapped == _check_windows(repo, ("WP01",))[0]

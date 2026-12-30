@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._support.standing import served_row
 from specify_cli.consolidation import wp_evidence as ev
 from specify_cli.lanes.models import ExecutionLane, LanesManifest
 from tests._support.status_seed import replace_status_rows
@@ -120,7 +121,7 @@ def _evaluate(
     single_branch: bool = False,
     landed_commit: str | None = None,
 ) -> ev.EvidenceReport:
-    work_packages = {wp: {"lane": lane} for wp, lane in approved.items()}
+    work_packages = {wp: served_row(lane) for wp, lane in approved.items()}
     return ev.evaluate_evidence(repo, fd, manifest, work_packages, (), events=lambda: events or [], is_single_branch=single_branch, landed_commit=landed_commit)
 
 
@@ -209,12 +210,6 @@ def test_ownership_is_never_read_from_a_coordination_copy(tmp_path: Path) -> Non
 
     assert ev._wp_task_dir(repo, _SLUG, coord_dir) == repo / "kitty-specs" / _SLUG
     assert ev.read_wp_ownership(repo, _SLUG, coord_dir, ["WP01"])[0] == {}
-
-
-def test_constants_for_the_attestation_writers() -> None:
-    assert ev.NO_IMPLEMENTATION == "no_implementation"
-    assert ev.is_no_implementation_attestation({"attestation": "no_implementation"})
-    assert not ev.is_no_implementation_attestation({"attestation": "approved_reviewed"}) and not ev.is_no_implementation_attestation(None)
 
 
 # --------------------------------------------------------------------------- lanes / coord verdicts

@@ -44,11 +44,12 @@ from specify_cli.lanes.compute import is_planning_lane
 from specify_cli.lanes.for_review_gate import status_only_excluded_prefixes
 from specify_cli.lanes.models import ExecutionLane, LanesManifest
 from specify_cli.ownership.matching import matches_owned, owned_patterns
-from specify_cli.status import OwnedFilesDeclaration, is_migration_actor
-from specify_cli.status_lanes import REVIEWED_LANES
+from specify_cli.status import OwnedFilesDeclaration, is_accepted
 
 if TYPE_CHECKING:
     from mission_runtime import OwnedCheckout
+
+    from specify_cli.status import WorkStates
 
 logger = logging.getLogger(__name__)
 
@@ -57,17 +58,9 @@ IMPLEMENTATION_UNREADABLE = "IMPLEMENTATION_UNREADABLE"
 EVIDENCE_WINDOW_UNCOMPUTABLE = "EVIDENCE_WINDOW_UNCOMPUTABLE"
 OWNERSHIP_UNRESOLVED = "OWNERSHIP_UNRESOLVED"
 
-#: ``policy_metadata[ATTESTATION_KEY]`` value of a no-implementation attestation. Its flag
-#: (``--attest-no-implementation``) is removed and none is recorded any more; records already in a
-#: status log are still read, so they are never taken for a review approval
-#: (``planning_approval_end``, ``preflight``).
-NO_IMPLEMENTATION = "no_implementation"
-
 #: ``policy_metadata[ATTESTATION_KEY]`` value of a lost-window attestation
 #: (``consolidate --attest-lost-window``, ``lost_window_attestation``).
 LOST_WINDOW = "lost_window"
-
-_APPROVED_MEMBERSHIP_LANES: frozenset[str] = REVIEWED_LANES
 
 
 def _bookkeeping_prefixes(mission_slug: str) -> tuple[str, ...]:
@@ -187,15 +180,19 @@ def _planning_window_start(repo_root: Path, lanes_manifest: LanesManifest, wp_id
     :class:`PlanningWindowUnresolved` when the history or git is unreadable, no opener is recorded, or
     the recorded window is not usable on the Mission branch.
     """
-    from specify_cli.status import window_opener_events
+    from specify_cli.status import TransitionError, window_opener_events
 
     if events is None:
         raise PlanningWindowUnresolved(IMPLEMENTATION_UNREADABLE, "the status history could not be read")
-    selection = window_opener_events(events, wp_id, cycle=True)
+    try:
+        states = _recorded_states(repo_root, lanes_manifest.mission_slug)
+    except TransitionError as exc:
+        raise PlanningWindowUnresolved(IMPLEMENTATION_UNREADABLE, f"the Mission's recorded lifecycle could not be read ({exc})") from exc
+    selection = window_opener_events(events, wp_id, cycle=True, states=states)
     if not (selection.candidates or selection.skipped):
         raise PlanningWindowUnresolved(EVIDENCE_WINDOW_UNCOMPUTABLE, f"{_NO_OPENER} for {wp_id}", opener_recorded=False)
     try:
-        start, why = _work_window_open(repo_root, events, wp_id, mission_branch, _planning_upstreams(repo_root, lanes_manifest, mission_branch))
+        start, why = _work_window_open(repo_root, events, states, wp_id, mission_branch, _planning_upstreams(repo_root, lanes_manifest, mission_branch))
     except GitProbeError as exc:
         raise PlanningWindowUnresolved(IMPLEMENTATION_UNREADABLE, f"git could not read the history of the Mission branch {mission_branch} ({exc})") from exc
     if start is None:
@@ -203,21 +200,28 @@ def _planning_window_start(repo_root: Path, lanes_manifest: LanesManifest, wp_id
     return start
 
 
-def _newest_forced_approval(events: Sequence[Any], wp_id: str) -> Any | None:
-    """*wp_id*'s newest recorded move into ``approved`` that is no review approval (an operator's forced move, never an attestation), or ``None``.
+def _definition_home(repo_root: Path, mission_slug: str, owned: OwnedCheckout | None = None) -> Path:
+    from mission_runtime import MissionArtifactKind, placement_seam
 
-    The fallback bound of :func:`planning_approval_end`: the documented remedy for a dropped
-    planning work package forces it to ``approved`` and attests it, and no review is recorded.
-    Taking that recorded operator act as the end still bounds the credit (later changes never
-    count); a review approval, when there is one, always decides first.
-    """
-    newest: Any | None = None
-    for event in events:
-        if event.wp_id != wp_id or str(event.to_lane) != "approved" or is_migration_actor(getattr(event, "actor", "")):
-            continue
-        if not _is_no_implementation_attestation(event):
-            newest = event
-    return newest
+    return placement_seam(repo_root, mission_slug, owned=owned).read_dir(MissionArtifactKind.WORK_PACKAGE_TASK)
+
+
+def _recorded_states(repo_root: Path, mission_slug: str, owned: OwnedCheckout | None = None) -> WorkStates:
+    """What each state of the Mission's recorded lifecycle means for a work window."""
+    from specify_cli.status import recorded_work_states
+
+    return recorded_work_states(_definition_home(repo_root, mission_slug, owned))
+
+
+def _accepting(repo_root: Path, lanes_manifest: LanesManifest) -> frozenset[str]:
+    """The states the Mission's recorded lifecycle lands work from (:func:`~specify_cli.status.accepted_states`)."""
+    from specify_cli.status import TransitionError, accepted_states, resolve_work_package_lifecycle
+
+    try:
+        accepting: frozenset[str] = accepted_states(resolve_work_package_lifecycle(_definition_home(repo_root, lanes_manifest.mission_slug)))
+    except TransitionError as exc:
+        raise PlanningWindowUnresolved(IMPLEMENTATION_UNREADABLE, f"the Mission's recorded lifecycle could not be read ({exc})") from exc
+    return accepting
 
 
 def planning_approval_end(repo_root: Path, lanes_manifest: LanesManifest, wp_id: str, events: Sequence[Any] | None) -> str:
@@ -225,9 +229,7 @@ def planning_approval_end(repo_root: Path, lanes_manifest: LanesManifest, wp_id:
 
     The planning lane's approval bound, as the approval stamp is a code lane's: a change to an owned
     path after the head the approval was recorded at is never approved authorship. The approval is
-    the one the code lanes' bound reads (``approved_bound.newest_approval_event``: not the
-    ``approved -> done`` restamp, not a migration event, not a forced move that records no review);
-    with none, the newest forced move into ``approved`` (:func:`_newest_forced_approval`). Its
+    the one the code lanes' bound reads (``approved_bound.newest_approval_event``), forced or not. Its
     ``lane_head`` is followed to its copy on a rebased branch, like the window start.
     Raises :class:`PlanningWindowUnresolved` when the history or git is unreadable, no approval is
     recorded, the shape is not the Mission-branch window, or the approval recorded no head that is on it.
@@ -240,7 +242,7 @@ def planning_approval_end(repo_root: Path, lanes_manifest: LanesManifest, wp_id:
     mission_branch = _planning_window_end(repo_root, lanes_manifest)
     if mission_branch is None:
         raise PlanningWindowUnresolved(EVIDENCE_WINDOW_UNCOMPUTABLE, f"the planning lane of {lanes_manifest.mission_slug} does not write to the Mission branch")
-    approval = newest_approval_event(events, wp_id) or _newest_forced_approval(events, wp_id)
+    approval = newest_approval_event(events, wp_id, _accepting(repo_root, lanes_manifest))
     if approval is None:
         raise PlanningWindowUnresolved(EVIDENCE_WINDOW_UNCOMPUTABLE, f"no approval is recorded for {wp_id}")
     recorded = stamp_of(approval)
@@ -333,7 +335,9 @@ def _rebased_open(repo_root: Path, recorded: str, tip: str, upstream_refs: Calla
     return follow.sha, "" if follow.miss is None else _REBASE_MISS[follow.miss]
 
 
-def _work_window_open(repo_root: Path, events: Sequence[Any], wp_id: str, tip: str, upstream_refs: Callable[[], tuple[str, ...]]) -> tuple[str | None, str]:
+def _work_window_open(
+    repo_root: Path, events: Sequence[Any], states: WorkStates, wp_id: str, tip: str, upstream_refs: Callable[[], tuple[str, ...]]
+) -> tuple[str | None, str]:
     """``(open SHA, "")`` of *wp_id*'s recorded work window on *tip*, or ``(None, why)`` when it has none (a typed gap).
 
     A recorded commit that a rebase took off the branch is followed to its copy (:func:`_rebased_open`).
@@ -344,7 +348,7 @@ def _work_window_open(repo_root: Path, events: Sequence[Any], wp_id: str, tip: s
         reachable: bool = sha_reachable_from(repo_root, ancestor, descendant)
         return reachable
 
-    outcome = window_open_of(events, wp_id, on_lane=lambda sha: is_ancestor(sha, tip), is_ancestor=is_ancestor)
+    outcome = window_open_of(events, wp_id, states=states, on_lane=lambda sha: is_ancestor(sha, tip), is_ancestor=is_ancestor)
     if isinstance(outcome, WindowOpen):
         return outcome.sha, ""
     cause = f": {outcome.detail}" if outcome.detail else ""
@@ -366,7 +370,7 @@ def _upstream_refs(repo_root: Path, mission_slug: str, branch: str, owned: Owned
 
 
 def _planning_window_before_landing(
-    repo_root: Path, mission_slug: str, wp_id: str, events: Sequence[Any], landed_head: str, written_to: str
+    repo_root: Path, mission_slug: str, wp_id: str, events: Sequence[Any], states: WorkStates, landed_head: str, written_to: str
 ) -> tuple[str, str] | None:
     """``(open SHA, Mission branch tip)`` of a planning work package whose window opened before its Mission landed, else ``None``.
 
@@ -383,7 +387,7 @@ def _planning_window_before_landing(
         reachable: bool = sha_reachable_from(repo_root, ancestor, descendant)
         return reachable
 
-    outcome = window_open_of(events, wp_id, on_lane=lambda sha: is_ancestor(sha, landed_head), is_ancestor=is_ancestor)
+    outcome = window_open_of(events, wp_id, states=states, on_lane=lambda sha: is_ancestor(sha, landed_head), is_ancestor=is_ancestor)
     if isinstance(outcome, WindowOpen) or outcome.reason is not WindowGapReason.NOT_ON_LANE:
         return None
     mission_branch = stored_mission_meta(repo_root, mission_slug).get("mission_branch")
@@ -393,7 +397,7 @@ def _planning_window_before_landing(
     if not _has_branch_ref(repo_root, ref):
         return None
     tip = resolve_commit(repo_root, ref)
-    start, _why = _work_window_open(repo_root, events, wp_id, tip, functools.partial(_upstream_refs, repo_root, mission_slug, mission_branch, None))
+    start, _why = _work_window_open(repo_root, events, states, wp_id, tip, functools.partial(_upstream_refs, repo_root, mission_slug, mission_branch, None))
     return None if start is None else (start, tip)
 
 
@@ -417,7 +421,7 @@ def owned_change_verdict(
     window opened (:func:`_planning_window_before_landing`). *events*
     returns the status events in append order (``None`` when unreadable).
     """
-    from specify_cli.status import read_lane_head
+    from specify_cli.status import TransitionError, read_lane_head
 
     reading = read_lane_head(repo_root=repo_root, mission_slug=mission_slug, wp_id=wp_id, owned=owned)
     if reading.sha is None or reading.branch is None:
@@ -426,14 +430,20 @@ def owned_change_verdict(
     recorded = events()
     if recorded is None:
         return OwnedChangeVerdict(code=IMPLEMENTATION_UNREADABLE, detail="the Mission's recorded status could not be read")
+    try:
+        states = _recorded_states(repo_root, mission_slug, owned)
+    except TransitionError as exc:
+        return OwnedChangeVerdict(code=IMPLEMENTATION_UNREADABLE, detail=f"the Mission's recorded lifecycle could not be read ({exc})")
     tip = reading.sha
     open_sha: str | None
     try:
-        planned = _planning_window_before_landing(repo_root, mission_slug, wp_id, recorded, tip, reading.branch) if reading.planning_lane else None
+        planned = _planning_window_before_landing(repo_root, mission_slug, wp_id, recorded, states, tip, reading.branch) if reading.planning_lane else None
         if planned is not None:
             (open_sha, tip), why = planned, ""
         else:
-            open_sha, why = _work_window_open(repo_root, recorded, wp_id, tip, functools.partial(_upstream_refs, repo_root, mission_slug, reading.branch, owned))
+            open_sha, why = _work_window_open(
+                repo_root, recorded, states, wp_id, tip, functools.partial(_upstream_refs, repo_root, mission_slug, reading.branch, owned)
+            )
     except GitProbeError as exc:
         return OwnedChangeVerdict(code=IMPLEMENTATION_UNREADABLE, detail=str(exc))
     if open_sha is None:
@@ -502,21 +512,9 @@ def is_lost_window_attestation(policy_metadata: Mapping[str, object] | None) -> 
     return bool(policy_metadata) and (policy_metadata or {}).get(ATTESTATION_KEY) == LOST_WINDOW
 
 
-def is_no_implementation_attestation(policy_metadata: Mapping[str, object] | None) -> bool:
-    """True iff *policy_metadata* marks a (historical) no-implementation attestation."""
-    return bool(policy_metadata) and (policy_metadata or {}).get(ATTESTATION_KEY) == NO_IMPLEMENTATION
-
-
-def _is_no_implementation_attestation(event: Any) -> bool:
-    metadata = getattr(event, "policy_metadata", None) or {}
-    return metadata.get(ATTESTATION_KEY) == NO_IMPLEMENTATION and not is_migration_actor(getattr(event, "actor", ""))
-
-
 def _approved_wp_ids(work_packages: Mapping[str, Any], excluded_canceled_wp_ids: frozenset[str]) -> list[str]:
-    """Approved (or already-done), non-canceled work package ids of the reduced snapshot, sorted."""
-    return sorted(
-        wp for wp, state in work_packages.items() if wp not in excluded_canceled_wp_ids and str((state or {}).get("lane", "")) in _APPROVED_MEMBERSHIP_LANES
-    )
+    """The accepted (or already landed) work package ids of the served snapshot that are not kept out, sorted."""
+    return sorted(wp for wp, state in work_packages.items() if wp not in excluded_canceled_wp_ids and is_accepted(state))
 
 
 def _wp_task_dir(repo_root: Path, mission_slug: str, feature_dir: Path, *, owned: OwnedCheckout | None = None) -> Path:
@@ -705,7 +703,6 @@ __all__ = [
     "IMPLEMENTATION_MISSING",
     "IMPLEMENTATION_UNREADABLE",
     "LOST_WINDOW",
-    "NO_IMPLEMENTATION",
     "OWNERSHIP_UNRESOLVED",
     "OwnedChangeVerdict",
     "PlanningWindowUnresolved",
@@ -713,7 +710,6 @@ __all__ = [
     "guard_evidence",
     "has_owned_change",
     "is_lost_window_attestation",
-    "is_no_implementation_attestation",
     "owned_change_verdict",
     "planning_approval_end",
     "planning_evidence_window",

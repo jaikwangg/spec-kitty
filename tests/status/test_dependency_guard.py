@@ -29,10 +29,10 @@ from specify_cli.coordination.status_transition import (
 )
 from specify_cli.core.dependency_graph import DependencyReadiness, parse_wp_dependencies
 from specify_cli.lanes.recovery import RECOVERY_ACTOR, _get_recovery_transitions
-from specify_cli.status.dependency_verdict import UNRESOLVABLE_MARKER, readiness_from_snapshot, wp_lanes_from_snapshot
+from specify_cli.status.dependency_verdict import UNRESOLVABLE_MARKER, readiness_from_snapshot
 from specify_cli.status.emit import TransitionError, emit_status_transition, emit_status_transition_batch
 from specify_cli.status.locking import feature_status_lock
-from specify_cli.status.models import GuardContext, Lane, StatusEvent, StatusSnapshot, TransitionRequest
+from specify_cli.status.models import GuardContext, Lane, StatusEvent, TransitionRequest
 from specify_cli.status.reducer import materialize_snapshot
 from specify_cli.status.store import read_events
 from specify_cli.status.transition_context import TransitionContext
@@ -40,7 +40,7 @@ from specify_cli.status.transition_pipeline import prepare_transition
 from specify_cli.status.transitions import validate_transition
 from specify_cli.status.validate import validate_transition_legality
 from specify_cli.status.wp_metadata import WPMetadata
-from tests._support.mission_definition import foundation_lifecycle, record_mission_type
+from tests._support.mission_definition import foundation_lifecycle, record_dependency_states, record_mission_type
 from tests._support.served_rows import state_mission_ledger
 from tests._support.status_seed import seed_status_event, seed_status_events
 from tests.status.conftest import seed_wp_to_planned
@@ -159,6 +159,28 @@ def test_flat_shell_refuses_verdictless_claim_of_dep_blocked_wp(feature_dir: Pat
         emit_status_transition(_claim_request(feature_dir, "WP02"))
 
 
+def test_the_states_the_lifecycle_names_decide_what_satisfies_a_dependency(feature_dir: Path) -> None:
+    """Operator ruling 2026-12-30: under ``satisfied_by: [done]`` an approved dependency does not open the claim; a done one does."""
+    record_dependency_states(feature_dir, "done")
+    _dependent_pair(feature_dir, Lane.CLAIMED, Lane.IN_PROGRESS, Lane.FOR_REVIEW, Lane.IN_REVIEW, Lane.APPROVED)
+
+    with pytest.raises(TransitionError, match="unsatisfied dependencies"):
+        emit_status_transition(_claim_request(feature_dir, "WP02"))
+
+    seed_status_event(feature_dir, _event("WP01", Lane.APPROVED, Lane.DONE))
+    assert emit_status_transition(_claim_request(feature_dir, "WP02")).to_lane == Lane.CLAIMED
+
+
+def test_a_dependency_the_operator_discontinued_does_not_hold_its_dependents(feature_dir: Path) -> None:
+    """It keeps the state it stood in, which no lifecycle names, so the operator's recorded reason answers instead."""
+    from specify_cli.coordination.operator_act import record_discontinuation
+
+    record_dependency_states(feature_dir, "done")
+    _dependent_pair(feature_dir, Lane.CLAIMED, Lane.IN_PROGRESS)
+    record_discontinuation(repo_root=feature_dir.parents[1], feature_dir=feature_dir, mission_slug=_SLUG, wp_id="WP01", reason="scope removed", actor="operator")
+    assert emit_status_transition(_claim_request(feature_dir, "WP02")).to_lane == Lane.CLAIMED
+
+
 # ── T021: the tri-state field and the guard clause (FR-012, C-004) ────────────
 
 
@@ -243,6 +265,7 @@ class TestPipelineThreadsReadiness:
                 from_lane="planned",
                 readiness=_readiness("WP01"),
                 lifecycle=LIFECYCLE,
+                opening_states=frozenset(),
             )
 
     def test_satisfied_verdict_builds_the_event(self, feature_dir: Path) -> None:
@@ -254,6 +277,7 @@ class TestPipelineThreadsReadiness:
             from_lane="planned",
             readiness=_readiness(),
             lifecycle=LIFECYCLE,
+            opening_states=frozenset(),
         )
         assert prepared.event is not None
         assert prepared.event.to_lane == Lane.CLAIMED
@@ -273,6 +297,7 @@ class TestPipelineThreadsReadiness:
             "mission_slug": _SLUG,
             "mission_id": None,
             "from_lane": "planned",
+            "opening_states": frozenset(),
         }
         prepare_transition(readiness=_readiness(), **kwargs, lifecycle=LIFECYCLE)
         prepare_transition(readiness=None, **kwargs, lifecycle=LIFECYCLE)
@@ -292,17 +317,6 @@ class TestVerdictHelpers:
         assert verdict is not None
         assert verdict.satisfied is True
         assert verdict.dependencies == ()
-
-    def test_wp_lanes_from_snapshot_reports_lane_less_state_as_genesis(self) -> None:
-        snapshot = StatusSnapshot(
-            mission_slug=_SLUG,
-            materialized_at="2026-01-01T00:00:00+00:00",
-            event_count=0,
-            last_event_id=None,
-            work_packages={"WP01": {"actor": "x"}, "WP02": {"lane": "approved"}},
-            summary={},
-        )
-        assert wp_lanes_from_snapshot(snapshot) == {"WP01": "genesis", "WP02": "approved"}
 
     def test_declared_dependencies_missing_file_declares_nothing(self, feature_dir: Path) -> None:
         assert emit_module._declared_dependencies(feature_dir, "WP09") == ()

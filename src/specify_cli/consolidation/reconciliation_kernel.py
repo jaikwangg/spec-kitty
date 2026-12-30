@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from specify_cli.consolidation.git_probes import GitProbeError, commits_in_range, first_parent_commits_in_range
 from specify_cli.consolidation.wp_attribution import Unattributable, UnattributableReason
@@ -19,14 +19,9 @@ from specify_cli.core.constants import KITTIFY_DIR, KITTY_SPECS_DIR, WORKTREES_D
 from specify_cli.invocation.op_commit_policy import ROOT_KITTY_OPS_RECORD_RE
 from specify_cli.lanes.compute import is_planning_lane, lane_created_branch, lane_fully_canceled
 from specify_cli.lanes.models import ExecutionLane, LanesManifest
-from specify_cli.status_lanes import REVIEWED_LANES
 
-
-# Lanes that count as "approved" (an acceptable, merge-ready ending) for claim
-# membership. ``done`` is included so a resume that already baked ``done`` for a
-# WP still recognizes it as claimed (never re-derived here — the strings mirror
-# ``status.models.Lane`` values, the single lane vocabulary).
-_APPROVED_MEMBERSHIP_LANES: frozenset[str] = REVIEWED_LANES
+if TYPE_CHECKING:
+    from specify_cli.status import WorkStates
 
 
 # A repo-ROOT ``kitty-ops/<ULID>.jsonl`` Op-record orphan (#2251) — anchored to the
@@ -196,28 +191,60 @@ class _ClaimEventLog:
         self._lanes_manifest = lanes_manifest
         self._events: Sequence[Any] | None = None
         self._recorded: Sequence[Any] | None = None
+        self._annotations: Sequence[Any] = ()
         self._error: Exception | None = None
+        self._accepting: frozenset[str] | None = None
+        self._states: WorkStates | None = None
 
     def read(self) -> Sequence[Any] | None:
         """The events in append order, or ``None`` when the log cannot be read (then use :meth:`unreadable`)."""
         if self._events is None and self._error is None:
             # Lazy import: keeps this module import-light, as in ``build_approved_wp_set``.
-            from specify_cli.consolidation.commit_to_target_stamps import without_shared_branch_stamps
-            from specify_cli.status import StoreError, read_events
+            from specify_cli.consolidation.shared_branch_stamps import without_shared_branch_stamps
+            from specify_cli.status import StoreError, read_event_stream
 
             try:
-                self._recorded = read_events(self._feature_dir)
+                stream = read_event_stream(self._feature_dir)
             except StoreError as exc:
                 self._error = exc
             else:
-                # #7578 (ruling Q8): window stamps of a shared branch are not consolidation input.
+                self._recorded = stream.transitions
+                # #8630: window stamps of a shared branch are not consolidation input.
                 self._events = without_shared_branch_stamps(self._recorded, self._feature_dir, self._lanes_manifest)
+                self._annotations = without_shared_branch_stamps(stream.annotations, self._feature_dir, self._lanes_manifest)
         return self._events
 
     def read_recorded(self) -> Sequence[Any] | None:
         """The same events with every stamp as recorded, or ``None``: the planning lane's credit window is read from its own stamps (#7860)."""
         self.read()
         return self._recorded
+
+    def attested(self) -> dict[str, str | None]:
+        """The work packages whose kept-out work an operator attested absent or superseded, each with its stamp; empty when the log cannot be read."""
+        from specify_cli.consolidation.canceled_attestation import attestation_stamps
+
+        return attestation_stamps(self.read() or (), self._annotations)
+
+    def accepting(self) -> frozenset[str]:
+        """The states the Mission's recorded lifecycle lands work from (:func:`~specify_cli.status.accepted_states`), read once.
+
+        The claim refuses a lifecycle that cannot be read, or that declares no ``land``, before it asks this.
+        """
+        from specify_cli.status import accepted_states, resolve_work_package_lifecycle
+
+        if self._accepting is None:
+            self._accepting = accepted_states(resolve_work_package_lifecycle(self._feature_dir))
+        return self._accepting
+
+    def states(self) -> WorkStates:
+        """What the states of the recorded lifecycle mean for work windows, and whose work an operator discontinued; read once."""
+        from specify_cli.status import act_head, discontinuations, recorded_work_states
+
+        if self._states is None:
+            self.read()
+            heads = {wp_id: act_head(act) for wp_id, act in discontinuations(self._annotations).items()}
+            self._states = recorded_work_states(self._feature_dir).with_discontinued(heads)
+        return self._states
 
     def unreadable(self, lane_id: str, wp_id: str) -> Unattributable:
         """The ``events_unreadable`` outcome naming *lane_id* / *wp_id* and the store error."""
@@ -353,12 +380,17 @@ def _lane_tip_commits(repo_root: Path, coord_base_ref: str, branch: str) -> list
 
 
 def _is_approved_wp(wp: str, work_packages: Mapping[str, Mapping[str, object]]) -> bool:
-    """True when *wp* is in an approved membership lane (``approved`` / ``done``): the claim's one approval predicate."""
-    return str((work_packages.get(wp) or {}).get("lane", "")) in _APPROVED_MEMBERSHIP_LANES
+    """True when *wp*'s work is accepted, or already landed, by the Mission's recorded lifecycle: the claim's one approval predicate.
+
+    Landed work counts, so a resume that already recorded a work package's landing still claims it.
+    """
+    from specify_cli.status import is_accepted
+
+    return bool(is_accepted(work_packages.get(wp)))
 
 
 def _lane_is_approved(lane: object, work_packages: Mapping[str, Mapping[str, object]]) -> bool:
-    """True when at least one of *lane*'s WPs is in an approved membership lane."""
+    """True when at least one of *lane*'s WPs is accepted (:func:`_is_approved_wp`)."""
     wp_ids = getattr(lane, "wp_ids", ())
     return any(_is_approved_wp(wp, work_packages) for wp in wp_ids)
 
@@ -396,7 +428,6 @@ def is_mission_bookkeeping_path(path: str, mission_slug: str | None, planning_pr
 
 
 __all__ = [
-    "_APPROVED_MEMBERSHIP_LANES",
     "_ClaimEventLog",
     "_KITTY_OPS_ROOT_RECORD",
     "_LaneWalk",

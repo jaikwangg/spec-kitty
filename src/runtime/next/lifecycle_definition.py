@@ -135,6 +135,7 @@ BUILTIN_GUARDS: frozenset[str] = frozenset(
 )
 #: The built-in whose config schema is the packs contract's, not its guard file's (packs contract 0.1.0-rc.8).
 REVIEW_INDEPENDENT = "review-independent"
+_DEPENDENCY_READY = "dependency-ready"
 #: The event-naming keys of a ``builtin:review-independent`` config.
 REVIEW_INDEPENDENT_EVENT_KEYS: tuple[str, ...] = ("reviewer_events", "implementer_events", "since_events")
 _EVENT_NAME_SCHEMA: Mapping[str, Any] = {
@@ -394,6 +395,11 @@ class RecordedLifecycle:
     def terminal_states(self) -> frozenset[str]:
         return frozenset(state.id for state in self.states if state.terminal)
 
+    @property
+    def excluded_states(self) -> frozenset[str]:
+        """The states that declare ``incorporation: excluded`` (Charter ADR-0099)."""
+        return frozenset(state.id for state in self.states if state.excludes_incorporation)
+
     def edges_from(self, state: str) -> tuple[tuple[str, str], ...]:
         """The edges leaving ``state``, in the order they were declared."""
         return tuple(edge for edge in self.edges if edge[0] == state)
@@ -401,6 +407,18 @@ class RecordedLifecycle:
     def land_edges(self) -> tuple[tuple[str, str], ...]:
         """The edges that carry ``executor_action: land``, as ``(source, target)``, in the order they were declared."""
         return tuple(key for key, edge in self.edges.items() if any(action.lands for action in edge.actions))
+
+    def dependency_states(self) -> tuple[frozenset[str], frozenset[str]] | None:
+        """The states that satisfy a dependency, and those that do only with an operator's reason, as the
+        ``dependency-ready`` guard's config declares them; ``None`` when no edge configures that guard.
+
+        A move out of the initial state answers first: that is where a work package is claimed.
+        """
+        for _move, edge in sorted(self.edges.items(), key=lambda item: item[0][0] != self.initial):
+            for entry in edge.guards:
+                if self.guards[entry.ref].builtin == _DEPENDENCY_READY and entry.config:
+                    return frozenset(entry.config.get("satisfied_by", ())), frozenset(entry.config.get("satisfied_with_operator_reason", ()))
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -642,7 +660,7 @@ class DefinitionResolver:
 
     def _check_exclusions(self, lifecycle: RecordedLifecycle, at: str) -> None:
         """No ``land`` edge enters or leaves a state that excludes its work: it would say both "incorporate" and "do not" (Charter ADR-0099)."""
-        excluding = {state.id for state in lifecycle.states if state.excludes_incorporation}
+        excluding = lifecycle.excluded_states
         for edge in lifecycle.land_edges():
             for state_id in edge:
                 if state_id in excluding:
@@ -990,12 +1008,20 @@ def recorded_work_package_lifecycle(mission_dir: Path) -> RecordedLifecycle:
             content cannot be established.
         MissionHasNoWorkPackagesError: the recorded definition declares no lifecycle.
     """
+    return recorded_mission_work(mission_dir)[0]
+
+
+def recorded_mission_work(mission_dir: Path) -> tuple[RecordedLifecycle, MissionWork]:
+    """The lifecycle :func:`recorded_work_package_lifecycle` answers, with the steps recorded beside it, from one read.
+
+    Raises what :func:`recorded_work_package_lifecycle` raises.
+    """
     from runtime.next.mission_definition import frozen_definition  # imports this module
 
-    lifecycle = work_package_lifecycle(_require_recorded(mission_dir, frozen_definition(mission_dir)))
-    if lifecycle is None:
+    work = mission_work(_require_recorded(mission_dir, frozen_definition(mission_dir)))
+    if work.lifecycle is None:
         raise MissionHasNoWorkPackagesError(mission_dir.name)
-    return lifecycle
+    return work.lifecycle, work
 
 
 def _require_recorded(mission_dir: Path, definition: MissionDefinition | None) -> MissionDefinition:

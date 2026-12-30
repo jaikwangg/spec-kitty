@@ -31,17 +31,18 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from specify_cli.status import StatusEvent, WindowGap, WindowOpen, window_open_of
+from specify_cli.status import StatusEvent, WindowGap, WindowOpen, WorkStates, window_open_of
 
 from .approved_bound import (
     BoundRefusal,
     BoundRefusalCode,
     check_lane_effective,
     content_commits,
+    kept_out_lines,
     move_back_command,
     render_refusals,
 )
@@ -86,6 +87,7 @@ def approval_windows(
     events: Sequence[StatusEvent],
     stamps: Mapping[str, str],
     *,
+    states: WorkStates,
     classes: Mapping[str, WindowOpen | WindowGap] | None = None,
 ) -> tuple[ApprovalWindow, ...]:
     """One :class:`ApprovalWindow` per work package of *stamps* (``{wp_id: approval stamp}``), in that order.
@@ -99,7 +101,7 @@ def approval_windows(
     windows: list[ApprovalWindow] = []
     for wp_id, stamp in stamps.items():
         recorded = (classes or {}).get(wp_id)
-        open_stamp = recorded.sha if isinstance(recorded, WindowOpen) else approval_window_open_stamp(events, wp_id)
+        open_stamp = recorded.sha if isinstance(recorded, WindowOpen) else approval_window_open_stamp(events, wp_id, states)
         window = ApprovalWindow(wp_id, open_stamp, stamp)
         if window.degraded:
             logger.info("%s has no stamped claim: its approval window opens at the claim base (A-8)", wp_id)
@@ -179,6 +181,8 @@ def check_write_branch(
     lane_id: str,
     branch: str,
     approved_wp_ids: Iterable[str],
+    accepting: Collection[str],
+    states: WorkStates,
     claim_base: str,
     anchors: Iterable[str],
     is_bookkeeping: Callable[[str], bool],
@@ -210,6 +214,7 @@ def check_write_branch(
         lane_id=lane_id,
         branch=branch,
         approved_wp_ids=approved,
+        accepting=accepting,
         claim_base=claim_base,
         anchors=anchor_list,
         is_bookkeeping=is_bookkeeping,
@@ -221,14 +226,14 @@ def check_write_branch(
     stamps = dict(effective or {})
     if not stamps:
         return ()
-    opened = classes if classes is not None else _write_branch_classes(repo_root, events, approved, branch_tip)
+    opened = classes if classes is not None else _write_branch_classes(repo_root, events, approved, branch_tip, states)
     return _window_refusals(
         repo_root,
         lane_id=lane_id,
         branch=branch,
         tip=branch_tip,
         claim_base=claim_base,
-        windows=approval_windows(events, stamps, classes=opened),
+        windows=approval_windows(events, stamps, states=states, classes=opened),
         exempt=lane_exempt_commits(repo_root, claim_base, anchor_list),
         is_bookkeeping=is_bookkeeping,
     )
@@ -241,6 +246,8 @@ def check_write_branch_windows(
     lane_id: str,
     branch: str,
     approved_wp_ids: Iterable[str],
+    accepting: Collection[str],
+    states: WorkStates,
     claim_base: str,
     anchors: Iterable[str],
     is_bookkeeping: Callable[[str], bool],
@@ -253,7 +260,7 @@ def check_write_branch_windows(
     is reported in the gaps, sorted by work package, whatever the verdict.
     """
     approved = tuple(sorted(approved_wp_ids))
-    classes = _write_branch_classes(repo_root, events, approved, tip)
+    classes = _write_branch_classes(repo_root, events, approved, tip, states)
     gaps = tuple(GapEntry.from_gap(wp_id, lane_id, opened) for wp_id, opened in classes.items() if isinstance(opened, WindowGap))
     refusals = check_write_branch(
         repo_root,
@@ -261,6 +268,8 @@ def check_write_branch_windows(
         lane_id=lane_id,
         branch=branch,
         approved_wp_ids=approved,
+        accepting=accepting,
+        states=states,
         claim_base=claim_base,
         anchors=anchors,
         is_bookkeeping=is_bookkeeping,
@@ -276,6 +285,7 @@ def submission_refusals(
     events: Sequence[StatusEvent],
     lane_id: str,
     branch: str,
+    states: WorkStates,
     claimed_wp_ids: Iterable[str],
     claim_base: str,
     anchors: Iterable[str],
@@ -299,7 +309,8 @@ def submission_refusals(
     claimed = tuple(sorted(set(claimed_wp_ids)))
     if not claimed:
         return ()
-    windows = approval_windows(events, dict.fromkeys(claimed, tip), classes=_write_branch_classes(repo_root, events, claimed, tip))
+    classes = _write_branch_classes(repo_root, events, claimed, tip, states)
+    windows = approval_windows(events, dict.fromkeys(claimed, tip), states=states, classes=classes)
     if any(window.degraded for window in windows):
         return ()
     return _window_refusals(
@@ -340,9 +351,11 @@ def render_submission_refusals(refusals: Sequence[BoundRefusal], wp_id: str, tar
     return "\n".join(lines)
 
 
-def _write_branch_classes(repo_root: Path, events: Sequence[StatusEvent], approved: Sequence[str], tip: str) -> dict[str, WindowOpen | WindowGap]:
+def _write_branch_classes(
+    repo_root: Path, events: Sequence[StatusEvent], approved: Sequence[str], tip: str, states: WorkStates
+) -> dict[str, WindowOpen | WindowGap]:
     on_lane, is_ancestor = bind_lane_predicates(repo_root, tip)
-    return classify_windows(events, approved, on_lane=on_lane, is_ancestor=is_ancestor)
+    return classify_windows(events, approved, states=states, on_lane=on_lane, is_ancestor=is_ancestor)
 
 
 _LanePredicates = tuple[Callable[[str], bool], Callable[[str, str], bool]]
@@ -378,11 +391,12 @@ def classify_windows(
     events: Sequence[StatusEvent],
     wp_ids: Iterable[str],
     *,
+    states: WorkStates,
     on_lane: Callable[[str], bool],
     is_ancestor: Callable[[str, str], bool],
 ) -> dict[str, WindowOpen | WindowGap]:
     """``{wp_id: window open SHA or typed gap}`` for *wp_ids*, in that order (pure over the two predicates)."""
-    return {wp_id: window_open_of(events, wp_id, on_lane=on_lane, is_ancestor=is_ancestor) for wp_id in wp_ids}
+    return {wp_id: window_open_of(events, wp_id, states=states, on_lane=on_lane, is_ancestor=is_ancestor) for wp_id in wp_ids}
 
 
 def lane_windows(classes: Mapping[str, WindowOpen | WindowGap], stamps: Mapping[str, str | None]) -> tuple[ApprovalWindow, ...]:
@@ -402,6 +416,7 @@ def check_lane_windows(
     lane_id: str,
     branch: str,
     approved_wp_ids: Iterable[str],
+    accepting: Collection[str],
     claim_base: str,
     exemption_anchors: Iterable[str],
     windows: Sequence[ApprovalWindow],
@@ -441,6 +456,7 @@ def check_lane_windows(
         lane_id=lane_id,
         branch=branch,
         approved_wp_ids=approved_wp_ids,
+        accepting=accepting,
         claim_base=claim_base,
         anchors=anchors,
         is_bookkeeping=is_bookkeeping,
@@ -478,6 +494,9 @@ def _effective_windows(windows: Sequence[ApprovalWindow], effective: Mapping[str
 def _window_finding(refusal: BoundRefusal) -> str:
     sha = refusal.commits[0][:_SHORT_SHA]
     where = f"commit {sha} ('{refusal.path}') on branch '{refusal.branch}' ({refusal.lane_id})"
+    if refusal.kept_out is not None:
+        wp_id, state = refusal.kept_out
+        where = f"{where} is work of {wp_id}, which is in {state!r} and is kept out of the landing; it"
     if refusal.precedes_approvals:
         return (
             f"{where} was committed before {refusal.wp_ids[0]}'s review window opened, and no work package's newest approval "
@@ -519,14 +538,16 @@ def _window_block(windows: Sequence[BoundRefusal], mission_slug: str) -> list[st
     *windows* is never empty (both renderers pass only the window refusals they found). A commit
     made after a work package's approval is cleared by sending that work package back for review and
     approving it again: its window keeps its start and the new approval stamp moves its end past the
-    commit. A revert never clears it (the revert is new content of its own), so none is advised. A
-    commit that precedes every approval (``precedes_approvals``) gets its own recovery: no approval covers it.
+    commit. A revert alone never clears it (the revert is new content of its own); one is advised beside the
+    new approval only for work kept out of the landing, which no approval lands. A commit that precedes
+    every approval (``precedes_approvals``) gets its own recovery: no approval covers it.
     """
     assert windows, "a window block needs at least one window refusal"
     findings = [_window_finding(refusal) for refusal in windows]
     wp_ids = list(dict.fromkeys(refusal.wp_ids[0] for refusal in windows if not refusal.precedes_approvals))
     lines = [f"{BoundRefusalCode.LANE_MOVED_AFTER_APPROVAL.value}: {findings[0]}", *findings[1:]]
     if wp_ids:
+        lines.extend(kept_out_lines([refusal for refusal in windows if not refusal.precedes_approvals]))
         lines.append(f"Recovery: Send {', '.join(wp_ids)} back for review and approve it again; the new approval then covers the commit:")
         lines.extend(f"{_COMMAND_INDENT}{move_back_command(wp_id, mission_slug)}" for wp_id in wp_ids)
     if any(refusal.precedes_approvals for refusal in windows):

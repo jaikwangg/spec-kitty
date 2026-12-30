@@ -48,10 +48,11 @@ from specify_cli.lanes.branch_naming import lane_branch_name
 from specify_cli.lanes.compute import is_planning_lane, is_repo_root_lane
 from specify_cli.lanes.models import ExecutionLane, LanesManifest
 from specify_cli.lanes.stale_check import AGENT_PLACEHOLDER
-from specify_cli.status import Lane, StatusEvent
+from specify_cli.status import InnerStateChanged, Standing, StatusEvent, is_discontinued, recorded_standing, will_not_land
 
 if TYPE_CHECKING:
     from specify_cli.consolidation.wp_attribution import Unattributable
+    from specify_cli.status import WorkStates
 
 __all__ = [
     "INCORPORATE_CONFLICT_EXIT",
@@ -68,10 +69,6 @@ __all__ = [
 #: 2026-11-20): non-zero so scripts notice, distinct from a refusal (1) and typer's usage error (2).
 INCORPORATE_CONFLICT_EXIT = 3
 
-#: The lanes a work package may incorporate from: it was claimed, or sent back for rework.
-_MAY_INCORPORATE = frozenset({Lane.CLAIMED, Lane.IN_PROGRESS})
-#: The lanes a work package leaves with the move-back command.
-_SEND_BACK_LANES = frozenset({Lane.FOR_REVIEW, Lane.IN_REVIEW, Lane.APPROVED, Lane.DONE})
 _IN_PROGRESS_REFS = ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")
 _SHORT = 12
 
@@ -133,27 +130,32 @@ def _short(sha: str) -> str:
     return sha[:_SHORT]
 
 
-def _move_back(wp_id: str, mission_slug: str, lane: Lane) -> str:
+def _move_back(wp_id: str, mission_slug: str, *, landed: bool) -> str:
     from specify_cli.consolidation.approved_bound import move_back_command
 
     command = move_back_command(wp_id, mission_slug)
-    return f'{command} --force --note "<why>"' if lane is Lane.DONE else command
+    return f'{command} --force --note "<why>"' if landed else command
 
 
-def _check_wp_may_incorporate(lane: Lane, wp_id: str, mission_slug: str) -> None:
-    """Refuse unless *wp_id* is ``claimed`` or ``in_progress`` (an approved WP must be sent back first)."""
-    if lane in _MAY_INCORPORATE:
+def _check_wp_may_incorporate(row: Mapping[str, Any] | None, states: WorkStates, wp_id: str, mission_slug: str) -> None:
+    """Refuse unless *wp_id* was claimed for work: accepted work, and work under review, is sent back first."""
+    state = str((row or {}).get("lane") or "")
+    if state not in states.states:
+        raise IncorporateRefused(IncorporateCode.PROBE_FAILED, f"{wp_id} has no readable lane in the status log ({(row or {}).get('lane')!r}).")
+    if state in states.opening and not is_discontinued(row):
         return
-    if lane in _SEND_BACK_LANES:
+    if is_discontinued(row):
+        message = f"{wp_id} is discontinued; only a work package whose work goes on can incorporate a sibling lane."
+    elif state in states.review | states.settled:
         message = (
-            f"{wp_id} is {lane}; a work package incorporates a sibling lane only after it was sent back for rework. "
-            f"Send it back first: {_move_back(wp_id, mission_slug, lane)}"
+            f"{wp_id} is {state}; a work package incorporates a sibling lane only after it was sent back for rework. "
+            f"Send it back first: {_move_back(wp_id, mission_slug, landed=recorded_standing(row) is Standing.LANDED)}"
         )
-    elif lane is Lane.PLANNED:
+    elif state == states.initial:
         claim = f"spec-kitty agent action implement {wp_id} --mission {mission_slug} --agent {AGENT_PLACEHOLDER}"
-        message = f"{wp_id} is planned: there is nothing to resolve yet. Claim it first: {claim}"
+        message = f"{wp_id} is {state}: there is nothing to resolve yet. Claim it first: {claim}"
     else:
-        message = f"{wp_id} is {lane}; only a claimed or in-progress work package can incorporate a sibling lane."
+        message = f"{wp_id} is {state}; only a claimed or in-progress work package can incorporate a sibling lane."
     raise IncorporateRefused(IncorporateCode.WP_NOT_SENT_BACK, message)
 
 
@@ -175,7 +177,7 @@ def _sibling_lane(manifest: LanesManifest, own_lane_id: str, sibling_lane_id: st
     return sibling
 
 
-def _approved_stamps(events: Sequence[StatusEvent], work_packages: Mapping[str, Mapping[str, Any]], lane: ExecutionLane) -> dict[str, str]:
+def _approved_stamps(status: _MissionStatus, lane: ExecutionLane) -> dict[str, str]:
     """``{wp_id: newest approval stamp}`` of *lane*'s approved or done work packages; refuse an unstamped one.
 
     Approved membership is the gate's one predicate (``reconciliation_authorship.approved_wp_ids``, squad-3 A5).
@@ -183,10 +185,10 @@ def _approved_stamps(events: Sequence[StatusEvent], work_packages: Mapping[str, 
     from specify_cli.consolidation.approved_bound import approval_stamp
     from specify_cli.consolidation.reconciliation_authorship import approved_wp_ids
 
-    approved = approved_wp_ids(lane, work_packages)
+    approved = approved_wp_ids(lane, status.work_packages)
     if not approved:
         raise IncorporateRefused(IncorporateCode.NO_APPROVAL_STAMP, f"{lane.lane_id} has no approved work package, so it has no approval stamp to incorporate.")
-    stamps = {wp: approval_stamp(events, wp) for wp in approved}
+    stamps = {wp: approval_stamp(status.events, wp, status.accepting) for wp in approved}
     unstamped = [wp for wp, stamp in stamps.items() if stamp is None]
     if unstamped:
         raise IncorporateRefused(
@@ -223,7 +225,7 @@ def _require_stamp_on_branch(repo_root: Path, stamp: str, branch: str, lane_id: 
 
 
 def _canceled_wp_ids(work_packages: Mapping[str, Mapping[str, Any]], wp_ids: Sequence[str]) -> list[str]:
-    return [wp for wp in wp_ids if str((work_packages.get(wp) or {}).get("lane")) == Lane.CANCELED]
+    return [wp for wp in wp_ids if will_not_land(work_packages.get(wp))]
 
 
 def _refusal(lane_id: str, wp_id: str, stamp: str, why: str) -> IncorporateRefused:
@@ -286,7 +288,7 @@ def _refuse_attributed_commits(repo_root: Path, commits: frozenset[str], lane_id
         raise _refusal(lane_id, wp_id, stamp, f"reaches commits ({', '.join(_short(sha) for sha in under)})")
 
 
-def _canceled_window_merges(repo_root: Path, events: Sequence[StatusEvent], wp_id: str, stamp: str, base_ref: str) -> list[str]:
+def _canceled_window_merges(repo_root: Path, status: _MissionStatus, wp_id: str, stamp: str, base_ref: str) -> list[str]:
     """The merges the stamp reaches beyond *base_ref* (through any parent) that lie inside *wp_id*'s work windows.
 
     ``resolve_canceled_wp`` never attributes a merge to a work package, so content folded into a
@@ -299,7 +301,7 @@ def _canceled_window_merges(repo_root: Path, events: Sequence[StatusEvent], wp_i
     from specify_cli.consolidation.wp_attribution import merges_in_canceled_windows
 
     merges = merges_beyond(repo_root, stamp, [base_ref])
-    inside = merges_in_canceled_windows(repo_root, events, [wp_id], merges)
+    inside = merges_in_canceled_windows(repo_root, status.events, [wp_id], merges, status.states)
     return [sha for sha in merges if sha in inside]
 
 
@@ -325,14 +327,12 @@ def _merge_own_paths(repo_root: Path, merge: str, lane_id: str, attributes_sourc
         raise _attributes_refusal(f"{lane_id}: merge {_short(merge)} in a canceled work window", exc) from exc
 
 
-def _refuse_canceled_merges(
-    repo_root: Path, events: Sequence[StatusEvent], lane_id: str, wp_id: str, stamp: str, *, base_ref: str, attributes_source: str | None
-) -> None:
+def _refuse_canceled_merges(repo_root: Path, status: _MissionStatus, lane_id: str, wp_id: str, stamp: str, *, base_ref: str, attributes_source: str | None) -> None:
     """Refuse when the stamp reaches a merge in the canceled WP's window that adds content of its own, or cannot be judged."""
     from specify_cli.consolidation import git_probes
 
     try:
-        merges = _canceled_window_merges(repo_root, events, wp_id, stamp, base_ref)
+        merges = _canceled_window_merges(repo_root, status, wp_id, stamp, base_ref)
     except git_probes.GitProbeError as exc:
         raise _refusal(lane_id, wp_id, stamp, f"cannot be cleared: a merge in the window cannot be judged ({exc})") from exc
     for merge in merges:
@@ -365,13 +365,14 @@ def _refuse_canceled_content_under_stamp(
     from specify_cli.consolidation.wp_attribution import Unattributable, resolve_canceled_wp
 
     events = status.events
-    attested = attestation_stamps(events)
+    attested = attestation_stamps(events, status.annotations)
     canceled = _canceled_wp_ids(status.work_packages, sibling.wp_ids)
     anchors = [anchor for wp in canceled if (anchor := attested.get(wp))]
     for wp_id in canceled:
         outcome = resolve_canceled_wp(
             repo_root,
             events=events,
+            states=status.states,
             lane_id=sibling.lane_id,
             lane_wp_ids=sibling.wp_ids,
             canceled_wp_id=wp_id,
@@ -386,7 +387,7 @@ def _refuse_canceled_content_under_stamp(
                 continue
             raise _unattributable_refusal(sibling.lane_id, wp_id, outcome, overridable=outcome.reason in OVERRIDABLE_REASONS, route=route)
         _refuse_attributed_commits(repo_root, outcome.commits, sibling.lane_id, wp_id, stamp)
-        _refuse_canceled_merges(repo_root, events, sibling.lane_id, wp_id, stamp, base_ref=base_ref, attributes_source=attributes_source)
+        _refuse_canceled_merges(repo_root, status, sibling.lane_id, wp_id, stamp, base_ref=base_ref, attributes_source=attributes_source)
 
 
 def _resolve_sibling_stamp(
@@ -405,7 +406,7 @@ def _resolve_sibling_stamp(
     attributes_source = committed_attributes_source(repo_root, manifest.target_branch)
     sibling = _sibling_lane(manifest, own_lane_id, sibling_lane_id)
     branch = lane_branch_name(mission_slug, sibling.lane_id, target_branch=manifest.target_branch)
-    stamps = _approved_stamps(status.events, status.work_packages, sibling)
+    stamps = _approved_stamps(status, sibling)
     stamp = _newest_stamp(repo_root, stamps, sibling.lane_id)
     _require_stamp_on_branch(repo_root, stamp, branch, sibling.lane_id)
     _refuse_canceled_content_under_stamp(
@@ -440,26 +441,37 @@ class _MissionStatus:
 
     events: Sequence[StatusEvent]
     work_packages: Mapping[str, Mapping[str, Any]]
+    #: The states the recorded lifecycle lands work from: a move into one is an acceptance.
+    accepting: frozenset[str]
+    #: What each state of that lifecycle means for a work window.
+    states: WorkStates
+    annotations: Sequence[InnerStateChanged] = ()
 
 
 def _read_status(repo_root: Path, mission_slug: str) -> _MissionStatus:
     from specify_cli.coordination.surface_resolver import StatusReadPathNotFound, WorktreeRegistryUnavailable
-    from specify_cli.status import StoreError, materialize_status, read_status_events, resolve_status_read
+    from specify_cli.status import (
+        StoreError,
+        TransitionError,
+        accepted_states,
+        act_head,
+        discontinuations,
+        materialize_status,
+        read_status_stream,
+        recorded_work_states,
+        resolve_status_read,
+        resolve_work_package_lifecycle,
+    )
 
     try:
         surface = resolve_status_read(repo_root, mission_slug)
-        return _MissionStatus(read_status_events(surface), materialize_status(surface).work_packages)
-    except (OSError, StoreError, ValueError, StatusReadPathNotFound, WorktreeRegistryUnavailable) as exc:
+        accepting = accepted_states(resolve_work_package_lifecycle(surface.parser_dir))
+        stream = read_status_stream(surface)
+        heads = {wp_id: act_head(act) for wp_id, act in discontinuations(stream.annotations).items()}
+        states = recorded_work_states(surface.parser_dir).with_discontinued(heads)
+        return _MissionStatus(stream.transitions, materialize_status(surface).work_packages, accepting, states, stream.annotations)
+    except (OSError, StoreError, TransitionError, ValueError, StatusReadPathNotFound, WorktreeRegistryUnavailable) as exc:
         raise IncorporateRefused(IncorporateCode.PROBE_FAILED, f"the status of {mission_slug} cannot be read: {exc}") from exc
-
-
-def _wp_lane(work_packages: Mapping[str, Mapping[str, Any]], wp_id: str) -> Lane:
-    state = work_packages.get(wp_id) or {}
-    raw = state.get("lane")
-    try:
-        return Lane(str(raw))
-    except ValueError as exc:
-        raise IncorporateRefused(IncorporateCode.PROBE_FAILED, f"{wp_id} has no readable lane in the status log ({raw!r}).") from exc
 
 
 def _own_lane_ref(repo_root: Path, mission_slug: str, manifest: LanesManifest, own: ExecutionLane) -> str:
@@ -502,7 +514,7 @@ def prepare_incorporation(repo_root: Path, mission_slug: str, wp_id: str, siblin
     and the merge-attribute guard over both merges the command would make (squad-3 I2), so a refusal precedes every side effect."""
     status = _read_status(repo_root, mission_slug)
     if check_wp:
-        _check_wp_may_incorporate(_wp_lane(status.work_packages, wp_id), wp_id, mission_slug)
+        _check_wp_may_incorporate(status.work_packages.get(wp_id), status.states, wp_id, mission_slug)
     manifest = _read_manifest(repo_root, mission_slug)
     own = manifest.lane_for_wp(wp_id)
     if own is None:

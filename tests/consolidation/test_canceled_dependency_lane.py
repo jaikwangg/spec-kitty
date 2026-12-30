@@ -23,6 +23,9 @@ from pathlib import Path
 
 import pytest
 
+from tests._support.mission_definition import ensure_recorded_lifecycle
+from tests._support.standing import served_row
+from tests._support.standing import foundation_work_states
 from specify_cli.policy.lane_tip_recorder import install_lane_tip_recorder
 from specify_cli.consolidation.reconciliation import (
     _ClaimEventLog,
@@ -196,7 +199,7 @@ def test_target_base_keeps_target_history_out_of_the_canceled_set(dep: Dep) -> N
 
 
 def test_authored_claim_drops_the_canceled_commit_from_the_dependent_lane(dep: Dep) -> None:
-    lanes_approved = {"WP02": {"lane": "approved"}}
+    lanes_approved = {"WP02": served_row("approved")}
     before = _collect_authored(dep.repo, dep.manifest, lanes_approved, dep.base, canceled_lane_commits=frozenset())
     assert dep.canceled_sha in before[0]  # the pre-fix claim: canceled work counted as approved authorship
 
@@ -281,6 +284,7 @@ def _event_log(dep: Dep, events: list[StatusEvent] | None) -> _ClaimEventLog:
     """A claim event-log reader over a Mission whose ledger holds exactly *events* (``None``: it has no ledger)."""
     feature_dir = dep.repo.parent / "feature"
     feature_dir.mkdir(exist_ok=True)
+    ensure_recorded_lifecycle(feature_dir)
     if events is not None:
         use_real_services()
         use_empty_services()
@@ -458,7 +462,7 @@ def test_multi_lane_contribution_is_recorded_at_an_authored_commit_not_a_cancele
     _git(dep.repo, "checkout", "-q", "-b", _branch("lane-c"), dep.base)
     _commit(dep.repo, _ALPHA, "ALPHA = 'another lane'\n")
     manifest = _manifest(_lane("lane-b", "WP02"), _lane("lane-c", "WP03"))
-    approved = {"WP02": {"lane": "approved"}, "WP03": {"lane": "approved"}}
+    approved = {"WP02": served_row("approved"), "WP03": served_row("approved")}
     # lane-b's tip is dep.approved_sha; mark it canceled so lane-b authors only dep.canceled_sha (ALPHA).
     *_, path_contributions, _content = _collect_authored(dep.repo, manifest, approved, dep.base, None, canceled_lane_commits=frozenset({dep.approved_sha}))
 
@@ -539,6 +543,7 @@ def _resolve_in_lane_b(dep: Dep, *, never_exempt: frozenset[str]) -> Attributed 
         is_bookkeeping=lambda _path: False,
         closed_world_anchors=[_branch("lane-a")],
         never_exempt_commits=never_exempt,
+        states=foundation_work_states(),
     )
 
 

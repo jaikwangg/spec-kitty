@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,9 +28,9 @@ from specify_cli.consolidation.approved_bound import (
     unreviewed_merge_candidates,
     unreviewed_resolution_merges,
 )
-from specify_cli.consolidation.git_probes import GitProbeError, resolve_commit
+from specify_cli.consolidation.git_probes import GitProbeError, commits_in_range, resolve_commit
 from specify_cli.consolidation.reconciliation_authorship import own_approval_stamps
-from specify_cli.consolidation.wp_attribution import GapEntry, merges_in_canceled_windows
+from specify_cli.consolidation.wp_attribution import GapEntry, approval_window_open_stamp, merges_in_canceled_windows
 from specify_cli.consolidation.write_branch_bound import (
     bind_lane_predicates,
     check_lane_windows,
@@ -39,9 +39,9 @@ from specify_cli.consolidation.write_branch_bound import (
     render_lane_window_refusals,
 )
 from specify_cli.consolidation.reconciliation_kernel import (
-    _APPROVED_MEMBERSHIP_LANES,
     _ClaimEventLog,
     _closed_world_anchors,
+    _is_approved_wp,
     _is_bookkeeping,
     _lane_branch_for,
     _planning_prefix,
@@ -50,7 +50,7 @@ from specify_cli.lanes._git import branch_exists
 from specify_cli.lanes.auto_rebase_record import AutoRebaseRecordError, is_recorded
 from specify_cli.lanes.compute import is_planning_lane, lane_fully_canceled
 from specify_cli.lanes.models import ExecutionLane, LanesManifest
-from specify_cli.status import WindowGap, WindowOpen
+from specify_cli.status import WindowGap, WindowOpen, WorkStates, is_discontinued, stamp_of, will_not_land
 
 
 @dataclass(frozen=True)
@@ -93,6 +93,10 @@ class _LaneScope:
     work_packages: Mapping[str, Any]
     excluded: frozenset[str]
     events: Sequence[Any]
+    #: The states the recorded lifecycle lands work from: a move into one is an acceptance.
+    accepting: frozenset[str]
+    #: What each state of that lifecycle means for a work window.
+    states: WorkStates
     claim_base: str
     window_base: str | None
     frozen_tips: Mapping[str, str] | None
@@ -133,8 +137,8 @@ def _bound_approved_wp_ids(
     work_packages: Mapping[str, Any],
     excluded_canceled_wp_ids: frozenset[str],
 ) -> list[str]:
-    """The work package ids of *lane* whose approval bounds it: approved membership, not canceled-with-provenance."""
-    return [wp for wp in lane.wp_ids if wp not in excluded_canceled_wp_ids and str((work_packages.get(wp) or {}).get("lane", "")) in _APPROVED_MEMBERSHIP_LANES]
+    """The work package ids of *lane* whose acceptance bounds it: accepted or landed, and not kept out."""
+    return [wp for wp in lane.wp_ids if wp not in excluded_canceled_wp_ids and _is_approved_wp(wp, work_packages)]
 
 
 def _bound_lanes(
@@ -164,9 +168,11 @@ def _bound_claim_base(repo_root: Path, window_base: str | None, coord_base_ref: 
     return window_base if window_base and resolves_commit(repo_root, window_base) else coord_base_ref
 
 
-def approval_stamp_anchors(events: Sequence[Any], lanes: Sequence[ExecutionLane], work_packages: Mapping[str, Any], excluded: frozenset[str]) -> list[str]:
+def approval_stamp_anchors(
+    events: Sequence[Any], lanes: Sequence[ExecutionLane], work_packages: Mapping[str, Any], excluded: frozenset[str], accepting: frozenset[str]
+) -> list[str]:
     """The approval stamps of every bounded lane: reviewed content the tool's own mission-branch merges bring into another lane."""
-    stamps = (approval_stamp(events, wp_id) for lane in lanes for wp_id in _bound_approved_wp_ids(lane, work_packages, excluded))
+    stamps = (approval_stamp(events, wp_id, accepting) for lane in lanes for wp_id in _bound_approved_wp_ids(lane, work_packages, excluded))
     return [stamp for stamp in stamps if stamp is not None]
 
 
@@ -244,10 +250,12 @@ def _approved_bound_verdict(
         work_packages=work_packages,
         excluded=excluded_canceled_wp_ids,
         events=events,
+        accepting=event_log.accepting(),
+        states=event_log.states(),
         claim_base=claim_base,
         window_base=window_base,
         frozen_tips=frozen_tips,
-        stamps_by_lane=_stamps_by_lane(events, lanes, work_packages, excluded_canceled_wp_ids),
+        stamps_by_lane=_stamps_by_lane(events, lanes, work_packages, excluded_canceled_wp_ids, event_log.accepting()),
         is_bookkeeping=functools.partial(_is_bookkeeping, mission_slug=lanes_manifest.mission_slug, planning_prefix=planning_prefix),
         canceled_commits=canceled_commits or {},
         dependency_commits=dependency_commits,
@@ -277,10 +285,10 @@ def _approved_bound_verdict(
 
 
 def _stamps_by_lane(
-    events: Sequence[Any], lanes: Sequence[ExecutionLane], work_packages: Mapping[str, Any], excluded: frozenset[str]
+    events: Sequence[Any], lanes: Sequence[ExecutionLane], work_packages: Mapping[str, Any], excluded: frozenset[str], accepting: frozenset[str]
 ) -> dict[str, tuple[str, ...]]:
     """``{lane_id: approval stamps of its bound work packages}``, lanes and stamps in :func:`approval_stamp_anchors` order."""
-    return {lane.lane_id: tuple(approval_stamp_anchors(events, [lane], work_packages, excluded)) for lane in lanes}
+    return {lane.lane_id: tuple(approval_stamp_anchors(events, [lane], work_packages, excluded, accepting)) for lane in lanes}
 
 
 def _canceled_window_exempt(scope: _LaneScope, lane: ExecutionLane) -> frozenset[str]:
@@ -290,6 +298,34 @@ def _canceled_window_exempt(scope: _LaneScope, lane: ExecutionLane) -> frozenset
     and canceled-content rules alone; a canceled work package with no usable attribution exempts nothing.
     """
     return frozenset(scope.canceled_commits.get(lane.lane_id, frozenset()))
+
+
+def _kept_out_states(work_packages: Mapping[str, Any], excluded: frozenset[str]) -> dict[str, str]:
+    """``{work package: how its refusal names its state}`` for the work packages kept out of the landing."""
+    return {wp: "discontinued" if is_discontinued(work_packages[wp]) else str(work_packages[wp]["lane"]) for wp in sorted(excluded) if wp in work_packages}
+
+
+def _naming_kept_out_author(
+    refusal: BoundRefusal, *, repo_root: Path, events: Sequence[Any], states: WorkStates, claim_base: str, kept_out: Mapping[str, str]
+) -> BoundRefusal:
+    """*refusal* with the first work package of *kept_out* that one of its commits belongs to, so its recovery says to take that work out.
+
+    A work package's work runs from the head its window opened at to the newest head recorded for it, or
+    to the head an operator discontinued it at. This only names the author in a refusal already decided:
+    a head this clone does not hold names nobody.
+    """
+    if refusal.code is not BoundRefusalCode.LANE_MOVED_AFTER_APPROVAL:
+        return refusal
+    for wp_id, state in kept_out.items():
+        opened = approval_window_open_stamp(events, wp_id, states) or claim_base
+        recorded = (stamp for event in reversed(events) if event.wp_id == wp_id and (stamp := stamp_of(event)) is not None)
+        head = states.discontinued.get(wp_id) or next(recorded, None)
+        try:
+            if head is not None and not set(refusal.commits).isdisjoint(commits_in_range(repo_root, opened, head)):
+                return replace(refusal, kept_out=(wp_id, state))
+        except GitProbeError:
+            continue
+    return refusal
 
 
 def _lane_verdict(scope: _LaneScope, lane: ExecutionLane, *, branch: str, tip: str) -> _LaneVerdict:
@@ -308,8 +344,16 @@ def _lane_verdict(scope: _LaneScope, lane: ExecutionLane, *, branch: str, tip: s
     approved = _bound_approved_wp_ids(lane, scope.work_packages, scope.excluded)
     closed_world = _closed_world_anchors(scope.lanes_manifest, lane, scope.window_base, excluded_canceled_wp_ids=scope.excluded, frozen_tips=scope.frozen_tips)
     on_lane, is_ancestor = bind_lane_predicates(scope.repo_root, tip)
-    classes = classify_windows(scope.events, approved, on_lane=on_lane, is_ancestor=is_ancestor)
+    classes = classify_windows(scope.events, approved, states=scope.states, on_lane=on_lane, is_ancestor=is_ancestor)
     gaps = tuple(GapEntry.from_gap(wp_id, lane.lane_id, opened) for wp_id, opened in classes.items() if isinstance(opened, WindowGap))
+    named = functools.partial(
+        _naming_kept_out_author,
+        repo_root=scope.repo_root,
+        events=scope.events,
+        states=scope.states,
+        claim_base=scope.claim_base,
+        kept_out=_kept_out_states(scope.work_packages, scope.excluded),
+    )
     if not any(isinstance(opened, WindowOpen) for opened in classes.values()):
         every_stamp = [stamp for stamps in scope.stamps_by_lane.values() for stamp in stamps]
         found = check_lane(
@@ -318,12 +362,13 @@ def _lane_verdict(scope: _LaneScope, lane: ExecutionLane, *, branch: str, tip: s
             lane_id=lane.lane_id,
             branch=branch,
             approved_wp_ids=approved,
+            accepting=scope.accepting,
             claim_base=scope.claim_base,
             anchors=[*closed_world, *every_stamp],
             is_bookkeeping=scope.is_bookkeeping,
             tip=tip,
         )
-        tier_one = () if found is None else (found,)
+        tier_one: tuple[BoundRefusal, ...] = () if found is None else (named(found),)
         return _LaneVerdict(tier_one=tier_one, gaps=gaps, unreviewed=_unreviewed_lane_merges(scope, lane, branch=branch, tip=tip, tier_one=tier_one))
     others = [stamp for lane_id, stamps in scope.stamps_by_lane.items() if lane_id != lane.lane_id for stamp in stamps]
     tier_one, tier_two = check_lane_windows(
@@ -332,19 +377,21 @@ def _lane_verdict(scope: _LaneScope, lane: ExecutionLane, *, branch: str, tip: s
         lane_id=lane.lane_id,
         branch=branch,
         approved_wp_ids=approved,
+        accepting=scope.accepting,
         claim_base=scope.claim_base,
         exemption_anchors=[*closed_world, *others],
-        windows=lane_windows(classes, approval_stamps(scope.events, approved)),
+        windows=lane_windows(classes, approval_stamps(scope.events, approved, scope.accepting)),
         is_bookkeeping=scope.is_bookkeeping,
         tip=tip,
         canceled_exempt=_canceled_window_exempt(scope, lane),
         dependency_exempt=scope.dependency_commits,
     )
+    tier_one = tuple(map(named, tier_one))
+    tier_two = tuple(map(named, tier_two))
     return _LaneVerdict(tier_one=tier_one, tier_two=tier_two, gaps=gaps, unreviewed=_unreviewed_lane_merges(scope, lane, branch=branch, tip=tip, tier_one=tier_one))
 
 
 _STAMP_UNKNOWN = frozenset({BoundRefusalCode.APPROVAL_STAMP_MISSING, BoundRefusalCode.APPROVAL_STAMP_NOT_ON_LANE})
-_CANCELED_LANE = "canceled"
 
 
 def _record_reader(repo_root: Path, branch: str) -> Callable[[str], bool]:
@@ -364,11 +411,11 @@ def _canceled_window_merges(scope: _LaneScope, lane: ExecutionLane, merges: Sequ
 
     The rule is :func:`~specify_cli.consolidation.wp_attribution.merges_in_canceled_windows`, the one
     definition ``implement --incorporate`` reads too; this lane only names its canceled work packages
-    (the excluded ones, and those whose lane is ``canceled``).
+    (the excluded ones).
     """
-    canceled = [wp for wp in lane.wp_ids if wp in scope.excluded or str((scope.work_packages.get(wp) or {}).get("lane", "")) == _CANCELED_LANE]
+    canceled = [wp for wp in lane.wp_ids if wp in scope.excluded or will_not_land(scope.work_packages.get(wp))]
     # ``wp_attribution`` is a mypy-skipped module (#7334): the typed local keeps the return honest.
-    inside: dict[str, str] = merges_in_canceled_windows(scope.repo_root, scope.events, canceled, merges)
+    inside: dict[str, str] = merges_in_canceled_windows(scope.repo_root, scope.events, canceled, merges, scope.states)
     return inside
 
 
@@ -418,7 +465,12 @@ def _unreviewed_lane_merges(scope: _LaneScope, lane: ExecutionLane, *, branch: s
     others = _other_lanes_spine_merges(scope, lane, bases)
     merges = [sha for sha in merges if sha not in others]
     wp_ids = list(lane.wp_ids)
-    own_stamps = own_approval_stamps(lane, scope.work_packages, approval_stamps(scope.events, wp_ids), approval_presync_stamps(scope.events, wp_ids))
+    own_stamps = own_approval_stamps(
+        lane,
+        scope.work_packages,
+        approval_stamps(scope.events, wp_ids, scope.accepting),
+        approval_presync_stamps(scope.events, wp_ids, scope.accepting),
+    )
     canceled_window = _canceled_window_merges(scope, lane, merges)
     candidates = unreviewed_merge_candidates(scope.repo_root, merges, own_stamps, canceled_window)
     if candidates:
@@ -455,11 +507,15 @@ def _render_lane_verdicts(verdicts: Sequence[_LaneVerdict], mission_slug: str) -
 
 @dataclass(frozen=True)
 class _WriteBranchScope:
-    """The one ``single_branch`` lane the S8 bound reads, the Mission branch it reads it through, and its approved work packages."""
+    """The one ``single_branch`` lane the S8 bound reads, and the Mission branch it reads it through.
+
+    *approved_wp_ids* are its approved work packages, *kept_out* those kept out of the landing, with their state.
+    """
 
     lane_id: str
     branch: str
     approved_wp_ids: tuple[str, ...]
+    kept_out: Mapping[str, str] = field(default_factory=dict)
 
 
 def _bound_write_branch(
@@ -481,7 +537,8 @@ def _bound_write_branch(
     approved = tuple(sorted(wp for lane in planning for wp in _bound_approved_wp_ids(lane, work_packages, excluded_canceled_wp_ids)))
     if not approved:
         return None
-    return _WriteBranchScope(planning[0].lane_id, branch, approved)
+    held = excluded_canceled_wp_ids.intersection(wp for lane in planning for wp in lane.wp_ids)
+    return _WriteBranchScope(planning[0].lane_id, branch, approved, _kept_out_states(work_packages, held))
 
 
 def _minted_write_branch(repo_root: Path, lanes_manifest: LanesManifest) -> tuple[str, list[ExecutionLane]] | None:
@@ -534,12 +591,18 @@ def _write_branch_verdict(
         lane_id=scope.lane_id,
         branch=scope.branch,
         approved_wp_ids=scope.approved_wp_ids,
+        accepting=event_log.accepting(),
+        states=event_log.states(),
         claim_base=claim_base,
         anchors=[window_base] if window_base else [],
         is_bookkeeping=functools.partial(_is_bookkeeping, mission_slug=lanes_manifest.mission_slug, planning_prefix=planning_prefix),
         tip=tip,
     )
     if refusals:
+        refusals = tuple(
+            _naming_kept_out_author(refusal, repo_root=repo_root, events=events, states=event_log.states(), claim_base=claim_base, kept_out=scope.kept_out)
+            for refusal in refusals
+        )
         return _BoundVerdict(refusal=render_write_branch_refusals(refusals, lanes_manifest.mission_slug), window_gaps=gaps)
     return _BoundVerdict(lane_tips=((scope.branch, tip),), lane_branches=((scope.lane_id, scope.branch),), window_gaps=gaps)
 
@@ -560,7 +623,7 @@ def submission_window_refusal(repo_root: Path, feature_dir: Path, lanes_manifest
     its planning lane, or the inputs cannot be read: consolidate keeps the guarantee, so this early
     reading leaves an unreadable event log or a failing git probe to consolidate's own refusal.
     """
-    from specify_cli.status import WINDOW_OPENING_LANES, Lane, materialize_snapshot
+    from specify_cli.status import materialize_snapshot, unlanded_wp_ids
 
     from .write_branch_bound import render_submission_refusals, submission_refusals
 
@@ -568,12 +631,13 @@ def submission_window_refusal(repo_root: Path, feature_dir: Path, lanes_manifest
     if bounded is None or not any(wp_id in lane.wp_ids for lane in bounded[1]):
         return None
     branch, planning = bounded
-    events = _ClaimEventLog(feature_dir, lanes_manifest).read()
+    event_log = _ClaimEventLog(feature_dir, lanes_manifest)
+    events = event_log.read()
     if events is None:
         return None
     work_packages = materialize_snapshot(feature_dir).work_packages or {}
-    opened = {event.wp_id for event in events if _lane_value(event.to_lane) in WINDOW_OPENING_LANES}
-    canceled = {wp for wp, state in work_packages.items() if _lane_value((state or {}).get("lane")) == Lane.CANCELED.value}
+    opened = {event.wp_id for event in events if _lane_value(event.to_lane) in event_log.states().opening}
+    canceled = unlanded_wp_ids(work_packages)
     claimed = [wp for lane in planning for wp in lane.wp_ids if wp in opened and wp not in canceled]
     planning_prefix = _planning_prefix(repo_root, feature_dir)
     try:
@@ -581,6 +645,7 @@ def submission_window_refusal(repo_root: Path, feature_dir: Path, lanes_manifest
         refusals = submission_refusals(
             repo_root,
             events=events,
+            states=event_log.states(),
             lane_id=planning[0].lane_id,
             branch=branch,
             claimed_wp_ids=claimed,

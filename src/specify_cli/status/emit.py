@@ -56,6 +56,7 @@ from .models import (
     VerificationResult,
     WPInnerStateDelta,
 )
+from .standing import Standing, is_discontinued, recorded_standing
 from .dependency_verdict import readiness_from_snapshot, unresolvable_readiness
 from .actor import build_status_actor, compose_status_actor
 from .resolved_binding import ResolvedBinding
@@ -407,6 +408,25 @@ def _coerce_declared_dependencies(raw: object, *, wp_id: str, wp_file: Path) -> 
     raise TransitionError(f"Cannot resolve the declared dependencies of {wp_id}: {wp_file} declares a malformed `dependencies` value ({raw!r})")
 
 
+def discontinued_refusal(wp_id: str, mission: str) -> str:
+    """Why nobody moves, starts or resumes a work package an operator discontinued."""
+    return (
+        f"[WORK_PACKAGE_DISCONTINUED] An operator discontinued {wp_id}, so its work does not go on. To take it up again, an operator records it: "
+        f'spec-kitty agent tasks discontinue {wp_id} --mission {mission} --resume --reason "<why>"'
+    )
+
+
+def _refuse_a_stopped_move(snapshot: StatusSnapshot, feature_dir: Path, wp_id: str) -> None:
+    """Refuse every move, a forced one too, of work an operator stopped: the work package or the whole Mission. Only the operator takes it up again."""
+    from specify_cli.status.lifecycle import cancelled_mission_refusal  # noqa: PLC0415 -- lifecycle imports the read side of this package
+
+    refusal = cancelled_mission_refusal(feature_dir)
+    if refusal is not None:
+        raise TransitionError(refusal)
+    if is_discontinued(snapshot.work_packages.get(wp_id)):
+        raise TransitionError(discontinued_refusal(wp_id, feature_dir.name))
+
+
 def _resolve_dependency_readiness(
     planning_feature_dir: Path,
     wp_id: str,
@@ -458,14 +478,25 @@ def resolve_work_package_lifecycle(planning_feature_dir: Path, *, owned: OwnedCh
     no move is decided from it. A Mission without Work Packages raises
     ``MissionHasNoWorkPackagesError`` (FR-005), which its doors refuse by name first.
     """
-    from runtime.next.lifecycle_definition import recorded_work_package_lifecycle  # noqa: PLC0415 -- the runtime package loads this one
+    lifecycle, _opening_states = resolve_move_rules(planning_feature_dir, owned=owned)
+    return lifecycle
+
+
+def resolve_move_rules(planning_feature_dir: Path, *, owned: OwnedCheckout | None = None) -> tuple[RecordedLifecycle, frozenset[str]]:
+    """The lifecycle a move is decided by, and the states a move into which opens a work window, from one read of the record.
+
+    Raises what :func:`resolve_work_package_lifecycle` raises.
+    """
+    from runtime.next.lifecycle_definition import recorded_mission_work  # noqa: PLC0415 -- the runtime package loads this one
     from runtime.next.mission_definition import MissionDefinitionError  # noqa: PLC0415
 
+    from .work_states import work_states  # noqa: PLC0415
+
     try:
-        lifecycle: RecordedLifecycle = recorded_work_package_lifecycle(_primary_planning_dir(planning_feature_dir, owned=owned))
+        lifecycle, work = recorded_mission_work(_primary_planning_dir(planning_feature_dir, owned=owned))
     except MissionDefinitionError as exc:
         raise TransitionError(f"[{exc.error_code}] Cannot decide the move: the Mission's recorded definition cannot be read ({exc})") from exc
-    return lifecycle
+    return lifecycle, work_states(work).opening
 
 
 def _decide_before_the_lock(
@@ -907,9 +938,9 @@ def _infer_owned_change(
 
 
 def done_move_evidence(repo_root: Path, mission_slug: str, planning_feature_dir: Path, wp_ids: Iterable[str]) -> dict[str, DoneMoveEvidence]:
-    """What ``implementation-ready`` would read for each approved work package of *wp_ids* at ``approved -> done``, the move ``consolidate`` records.
+    """What ``implementation-ready`` would read for each accepted work package of *wp_ids* on the landing move ``consolidate`` records.
 
-    Empty when the Mission's recorded lifecycle does not name the guard on that edge. Read-only: the
+    Empty when the Mission's recorded lifecycle does not name the guard on a landing edge. Read-only: the
     same evidence function as the move itself, over the Mission's status log.
 
     Raises :class:`TransitionError` when the recorded definition cannot be read; an unreadable status
@@ -920,19 +951,21 @@ def done_move_evidence(repo_root: Path, mission_slug: str, planning_feature_dir:
     from .read_surface import materialize_status, read_status_events, resolve_status_read  # noqa: PLC0415
     from .transitions import edge_guarded_by  # noqa: PLC0415
 
-    if not edge_guarded_by(resolve_work_package_lifecycle(planning_feature_dir), Lane.APPROVED, Lane.DONE, "implementation-ready"):
+    lifecycle = resolve_work_package_lifecycle(planning_feature_dir)
+    guarded = {source for source, target in lifecycle.land_edges() if edge_guarded_by(lifecycle, source, target, "implementation-ready")}
+    if not guarded:
         return {}
     surface = resolve_status_read(repo_root, mission_slug)
     events = read_status_events(surface)
     work_packages = materialize_status(surface).work_packages
     found: dict[str, DoneMoveEvidence] = {}
     for wp_id in wp_ids:
-        lane = str((work_packages.get(wp_id) or {}).get("lane", ""))
-        if lane == Lane.DONE:
+        row = work_packages.get(wp_id)
+        if recorded_standing(row) is Standing.LANDED:
             landing = next(event for event in reversed(events) if event.wp_id == wp_id)
             if wp_evidence.is_lost_window_attestation(landing.policy_metadata):
                 found[wp_id] = DoneMoveEvidence(None, f"{wp_id} is recorded done on the operator's attestation", landed_on_attestation=True)
-        if lane != Lane.APPROVED:
+        if row is None or str(row.get("lane", "")) not in guarded:
             continue
         code, detail = wp_evidence.guard_evidence(repo_root, mission_slug, planning_feature_dir, wp_id, lambda: events)
         found[wp_id] = DoneMoveEvidence(code, detail)
@@ -1182,13 +1215,14 @@ def emit_status_transition(  # NOSONAR — central orchestration hub; 15 of 20 p
 
         # Step 2: read the served status once (NFR-004); ``from_lane`` and the dependency verdict both come from it.
         snapshot = _reduce_write_surface(canonical_feature_dir)
+        _refuse_a_stopped_move(snapshot, canonical_feature_dir, request.wp_id)
         from_lane = _derive_from_lane(canonical_feature_dir, request.wp_id, snapshot=snapshot)
 
         # Step 3: the dependency verdict, in-lock, against the write surface
         # (FR-013). The declaration reader resolves PRIMARY WP prompts even
         # when this flat shell writes a coord fallback surface.
         readiness = _resolve_dependency_readiness(canonical_feature_dir, request.wp_id, snapshot, owned=request.owned)
-        lifecycle = resolve_work_package_lifecycle(canonical_feature_dir, owned=request.owned)
+        lifecycle, opening_states = resolve_move_rules(canonical_feature_dir, owned=request.owned)
 
         # Step 4: the status-owned pipeline (validate + build; pure).
         from .lane_head import read_lane_head  # noqa: PLC0415
@@ -1200,6 +1234,7 @@ def emit_status_transition(  # NOSONAR — central orchestration hub; 15 of 20 p
             mission_id=mission_id,
             from_lane=from_lane,
             lifecycle=lifecycle,
+            opening_states=opening_states,
             readiness=readiness,
             resolve_subtasks_dir=_flat_subtasks_dir_resolver,
             lane_head_reader=read_lane_head,
@@ -1269,6 +1304,7 @@ def _prepare_batch(
     mission_id: str | None,
     from_lane: str,
     lifecycle: RecordedLifecycle,
+    opening_states: frozenset[str],
     readiness: DependencyReadiness,
     asset_verdicts: AssetGuardVerdicts | None = None,
 ) -> list[tuple[StatusEvent, PreparedTransition, TransitionRequest]]:
@@ -1306,6 +1342,7 @@ def _prepare_batch(
             mission_id=mission_id,
             from_lane=from_lane,
             lifecycle=lifecycle,
+            opening_states=opening_states,
             readiness=readiness,
             at=(batch_started_at + timedelta(microseconds=len(built))).isoformat(),
             resolve_subtasks_dir=_flat_subtasks_dir_resolver,
@@ -1347,9 +1384,10 @@ def emit_status_transition_batch(
         # One reduce of the write surface (NFR-004) feeds both the batch's
         # starting ``from_lane`` and its in-lock dependency verdict (FR-013).
         snapshot = _reduce_write_surface(feature_dir)
+        _refuse_a_stopped_move(snapshot, feature_dir, wp_id)
         from_lane: str = str(_derive_from_lane(feature_dir, wp_id, snapshot=snapshot))
         readiness = _resolve_dependency_readiness(feature_dir, wp_id, snapshot, owned=requests[0].owned)
-        lifecycle = resolve_work_package_lifecycle(feature_dir, owned=requests[0].owned)
+        lifecycle, opening_states = resolve_move_rules(feature_dir, owned=requests[0].owned)
         built = _prepare_batch(
             requests,
             feature_dir=feature_dir,
@@ -1357,6 +1395,7 @@ def emit_status_transition_batch(
             mission_id=mission_id,
             from_lane=from_lane,
             lifecycle=lifecycle,
+            opening_states=opening_states,
             readiness=readiness,
             asset_verdicts=asset_verdicts,
         )
@@ -1401,6 +1440,8 @@ def emit_inner_state_changed(
     at: str | None = None,
     repo_root: Path | None = None,
     owned: OwnedCheckout | None = None,
+    policy_metadata: Mapping[str, Any] | None = None,
+    authority_record: Mapping[str, str] | None = None,
 ) -> InnerStateChanged:
     """Persist a single off-axis ``InnerStateChanged`` annotation.
 
@@ -1425,6 +1466,8 @@ def emit_inner_state_changed(
         at: Optional ISO-8601 occurrence timestamp; defaults to now.
         repo_root: Optional repo root for status-lock resolution.
         owned: Validated ownership fact; retains its mission authority despite stale primary copies.
+        policy_metadata: What the annotation is a record of, when it records an operator's act.
+        authority_record: The authority record that act was made under.
 
     Returns:
         The persisted :class:`InnerStateChanged`.
@@ -1447,6 +1490,8 @@ def emit_inner_state_changed(
         actor=actor,
         at=at or now_utc_iso(),
         event_id=_generate_ulid(),
+        policy_metadata=policy_metadata,
+        authority=authority_record,
     )
 
     lock_root = _feature_status_lock_root(feature_dir, repo_root)

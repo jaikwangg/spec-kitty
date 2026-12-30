@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from specify_cli.status import WorkStates
 from specify_cli.consolidation.approved_bound import approval_presync_stamp, approval_stamp
 from specify_cli.consolidation.git_probes import (
     GitProbeError,
@@ -714,6 +715,8 @@ def _presence_scope(
     base: str,
     coord_base_ref: str,
     events: Sequence[Any] | None,
+    accepting: frozenset[str],
+    states: WorkStates,
     mission_tip: str | None = None,
     mission_base: str | None = None,
 ) -> _PresenceScope:
@@ -722,12 +725,12 @@ def _presence_scope(
         carried: frozenset[str] | None = frozenset(commits_in_range(repo_root, base, coord_base_ref))
     except GitProbeError:
         carried = None
-    lane_bases = {lane.lane_id: first_governed_open_stamp(events, frozenset(lane.wp_ids)) for lane in lanes_manifest.lanes} if events is not None else {}
+    lane_bases = {lane.lane_id: first_governed_open_stamp(events, frozenset(lane.wp_ids), states) for lane in lanes_manifest.lanes} if events is not None else {}
     # The gate-time presence axis reads the dependency-lane tips live (FR-015 freezes the claim-time readers only).
     canceled = _fully_canceled_lane_commits(repo_root, lanes_manifest, excluded_ids, base, base, frozen_tips=None)
     wp_ids = [wp for lane in lanes_manifest.lanes for wp in lane.wp_ids] if events is not None else []
-    stamps = {wp: approval_stamp(events, wp) for wp in wp_ids} if events is not None else {}
-    presync = {wp: approval_presync_stamp(events, wp) for wp in wp_ids} if events is not None else {}
+    stamps = {wp: approval_stamp(events, wp, accepting) for wp in wp_ids} if events is not None else {}
+    presync = {wp: approval_presync_stamp(events, wp, accepting) for wp in wp_ids} if events is not None else {}
     return _PresenceScope(
         base=base,
         carried=carried,
@@ -737,7 +740,7 @@ def _presence_scope(
         approval_presync_stamps=presync,
         mission_tip=mission_tip,
         mission_base=mission_base,
-        canceled_windows=canceled_window_commits(repo_root, events, excluded_ids, frozenset(wp_ids) - excluded_ids) if events is not None else frozenset(),
+        canceled_windows=canceled_window_commits(repo_root, events, excluded_ids, frozenset(wp_ids) - excluded_ids, states) if events is not None else frozenset(),
     )
 
 
@@ -920,6 +923,7 @@ def _collect_authored(
     attributes_source: str | None = None,
     events: Callable[[], Sequence[Any] | None] | None = None,
     mission_base: str | None = None,
+    attested: Callable[[], Collection[str]] | None = None,
 ) -> _AuthoredClaim:
     """Approved lanes → their OWN first-parent SHAs + patch-ids + FINAL blobs + FINAL deletions + multi-lane paths.
 
@@ -995,7 +999,7 @@ def _collect_authored(
     for lane in lanes_manifest.lanes:
         if not _lane_is_approved(lane, work_packages):
             continue
-        walk = _planning_walk(repo_root, lanes_manifest, lane, work_packages, coord_base_ref, sb_window, events, mission_base)
+        walk = _planning_walk(repo_root, lanes_manifest, lane, work_packages, coord_base_ref, sb_window, events, mission_base, attested)
         base, branch, first_parent, whole = walk.base, walk.branch, walk.spine, walk.whole
         full_authored = [sha for sha in first_parent if sha not in canceled_lane_commits]
         full_blobs, full_deletions = _lane_final_walk(repo_root, walk, canceled_lane_commits)

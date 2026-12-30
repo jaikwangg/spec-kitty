@@ -24,9 +24,9 @@ from specify_cli.status import (
     window_open_of,
 )
 from specify_cli.status.lane_head import LaneHeadReading
-from specify_cli.status.models import TransitionRequest
 from specify_cli.status.transition_pipeline import _wp_window_value
 from specify_cli.status.wp_window import GAP_DETAIL_MAX_LENGTH, CaptureCause
+from tests._support.standing import foundation_work_states
 
 pytestmark = [pytest.mark.fast]
 
@@ -36,8 +36,7 @@ _LONG_DETAIL = "d" * (GAP_DETAIL_MAX_LENGTH + 400)
 
 
 def _written(reading: LaneHeadReading) -> dict[str, Any]:
-    request = TransitionRequest(mission_slug="m", wp_id="WP01", to_lane="claimed", actor="claude")
-    value = _wp_window_value(request, reading, Lane.CLAIMED)
+    value = _wp_window_value(reading, opens=True)
     assert value is not None
     return value
 
@@ -55,7 +54,7 @@ def _read_back(value: dict[str, Any], *, on_lane: bool = True) -> WindowOpen | W
         execution_mode="worktree",
         policy_metadata={WP_WINDOW_KEY: value},
     )
-    return window_open_of([event], "WP01", on_lane=lambda _sha: on_lane, is_ancestor=lambda a, b: a == b)
+    return window_open_of([event], "WP01", on_lane=lambda _sha: on_lane, is_ancestor=lambda a, b: a == b, states=foundation_work_states())
 
 
 @pytest.mark.parametrize("sha", [_SHA1, _SHA256])

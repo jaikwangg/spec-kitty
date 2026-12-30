@@ -97,8 +97,8 @@ def _mt_persist_rejection_cycle(st: _MoveTaskState, ports: TasksPorts) -> None:
 def _mt_finalize_plan(st: _MoveTaskState, ports: TasksPorts) -> None:
     """Execute the decision's authorised side-effect *inputs* and finalize the plan.
 
-    The override/arbiter persists already fired at their OLD guard positions — they
-    are NOT repeated here. Only the planned-rollback review cycle (which produces
+    The override persist already fired at its OLD guard position and is
+    NOT repeated here. Only the planned-rollback review cycle (which produces
     the feedback pointer) runs, then the plan is rebuilt when a side-effect produced
     a ``review_ref``.
 
@@ -167,7 +167,7 @@ def _mt_finalize_plan(st: _MoveTaskState, ports: TasksPorts) -> None:
     # seam) — the FSM then accepts those backward edges force-free instead of
     # promoting ``emit_force=True``.
     st.plan_review_result = _mt_plan_review_result(st)
-    if decision.is_review_rejection or decision.arbiter_forward:
+    if decision.is_review_rejection:
         # FR-006 (IC-04) NOTE: a forward ``in_review -> {approved,done}`` edge
         # is deliberately NOT added to this trigger. An earlier attempt widened
         # it here and threaded ``st.plan_review_result.reference`` into
@@ -196,7 +196,6 @@ def _mt_finalize_plan(st: _MoveTaskState, ports: TasksPorts) -> None:
             target_lane=str(st.target_lane),
             force=st.force,
             review_feedback_pointer=st.review_feedback_pointer,
-            arb_review_ref=st.arb_review_ref,
             note_text=st.note_text,
             review_result=st.plan_review_result,
             lifecycle=st.request.lifecycle if st.request is not None else None,
@@ -334,23 +333,13 @@ def _mt_warn_profileless_claim(st: _MoveTaskState) -> None:
 
 
 def _mt_warn_approval(st: _MoveTaskState) -> None:
-    """Tell the operator now when this approval recorded no lane head (#5668) or is a forced approval that is no review (#5721)."""
+    """Tell the operator now when this approval recorded no lane head, which ``consolidate`` refuses (#5668)."""
     import typer
 
-    from specify_cli.cli.commands.agent import tasks as _tasks
-    from specify_cli.consolidation.approved_bound import approval_warnings
+    from specify_cli.consolidation.approved_bound import unstamped_approval_warning
 
-    def _load() -> list[StatusEvent]:
-        return list(
-            _tasks.read_events_transactional(
-                feature_dir=st.feature_dir,
-                mission_slug=st.mission_slug,
-                repo_root=st.main_repo_root,
-                owned=st.owned,
-            )
-        )
-
-    for warning in approval_warnings(st.event, _load, repo_root=st.main_repo_root, mission_slug=st.mission_slug):
+    warning = unstamped_approval_warning(st.event, repo_root=st.main_repo_root, feature_dir=st.feature_dir, mission_slug=st.mission_slug)
+    if warning is not None:
         typer.echo(warning, err=True)
 
 

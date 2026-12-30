@@ -37,13 +37,13 @@ from __future__ import annotations
 from specify_cli.core.constants import KITTY_SPECS_DIR
 import logging
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from kernel.clock import now_utc, now_utc_iso, timedelta
 from kernel.git.read_cache import Depends, cached_git_read
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from mission_runtime import MissionArtifactKind, MissionTopology, TopologySurface, placement_seam
 from specify_cli.coordination.outbound import queue_fanout_emission
@@ -89,8 +89,8 @@ from specify_cli.status.models import (
     WPInnerStateDelta,
 )
 from specify_cli.status.reducer import materialize_snapshot
+from specify_cli.status.standing import has_ended
 from specify_cli.status.transition_pipeline import PreparedTransition, prepare_transition
-from specify_cli.status.transitions import is_terminal
 from specify_cli.status.wp_state import annotate as _annotate
 from specify_cli.workspace import canonicalize_feature_dir, delete_context
 
@@ -395,13 +395,15 @@ def _fallback_emit_single(
 
     def _primary() -> StatusEvent:
         event = _emit.emit_status_transition(request)
+        lifecycle = _emit.resolve_work_package_lifecycle(identity.feature_dir, owned=identity.owned)
         _tombstone_lane_workspace_context_on_cancel(
             repo_root=identity.repo_root,
             mission_slug=mission_slug,
             read_feature_dir=identity.feature_dir,
             event=event,
+            lifecycle=lifecycle,
         )
-        _clear_claim_base_on_terminal(repo_root=identity.repo_root, mission_slug=mission_slug, event=event)
+        _clear_claim_base_on_terminal(repo_root=identity.repo_root, mission_slug=mission_slug, event=event, lifecycle=lifecycle)
         return event
 
     def _coord() -> StatusEvent:
@@ -412,13 +414,15 @@ def _fallback_emit_single(
             return event
 
         event, coord_fd = _emit_on_coord(identity, mission_slug, emit=_flat_shell)
+        lifecycle = _emit.resolve_work_package_lifecycle(coord_fd, owned=identity.owned)
         _tombstone_lane_workspace_context_on_cancel(
             repo_root=identity.repo_root,
             mission_slug=mission_slug,
             read_feature_dir=coord_fd,
             event=event,
+            lifecycle=lifecycle,
         )
-        _clear_claim_base_on_terminal(repo_root=identity.repo_root, mission_slug=mission_slug, event=event)
+        _clear_claim_base_on_terminal(repo_root=identity.repo_root, mission_slug=mission_slug, event=event, lifecycle=lifecycle)
         return event
 
     return _emit_via_non_transactional_fallback(identity, mission_slug, primary_emit=_primary, coord_emit=_coord)
@@ -1175,23 +1179,11 @@ def has_transition_to_transactional(
 # ---------------------------------------------------------------------------
 
 
-def _lane_wp_ids_all_terminal(work_packages: dict[str, dict[str, Any]], wp_ids: tuple[str, ...]) -> bool:
-    """Return whether every WP in *wp_ids* has reached a terminal lane.
-
-    Mirrors ``status/doctor.py``'s ``check_orphan_workspaces`` all-terminal
-    gate (``all(wp.lane in {done, canceled})``), scoped to one lane's WPs
-    instead of every WP in the mission: the workspace-context JSON is
-    per-lane, while a ``canceled`` transition is emitted per-WP, so a lane's
-    shared context may only be tombstoned once every WP sharing that
-    worktree is done or canceled. A WP absent from *work_packages* (never
-    transitioned) is treated as non-terminal.
-    """
-    for wp_id in wp_ids:
-        wp_state = work_packages.get(wp_id)
-        lane_value = wp_state.get("lane") if wp_state else None
-        if lane_value is None or not is_terminal(lane_value):
-            return False
-    return True
+def _ending(lifecycle: RecordedLifecycle, event: StatusEvent) -> Literal["landed", "unlanded"] | None:
+    """How *event* ended its work package's work by the Mission's recorded lifecycle; ``None`` when it did not."""
+    if (str(event.from_lane), str(event.to_lane)) in lifecycle.land_edges():
+        return "landed"
+    return "unlanded" if str(event.to_lane) in lifecycle.terminal_states else None
 
 
 def _clear_claim_base_on_terminal(
@@ -1199,17 +1191,16 @@ def _clear_claim_base_on_terminal(
     repo_root: Path,
     mission_slug: str,
     event: StatusEvent,
+    lifecycle: RecordedLifecycle,
 ) -> None:
-    """Clear a repo-root-lane WP's claim-base ref once it reaches ``done``/
-    ``canceled`` (WP02/T007). This is the ONE terminal-transition call site
+    """Clear a repo-root-lane WP's claim-base ref once its work ended (WP02/T007). This is the ONE terminal-transition call site
     into :func:`specify_cli.lanes.claim_base.on_wp_terminal` -- WP07 extends
     that same hook to also clear the lane-tip ref, so a second terminal call
-    site is never added here. No-op when the transition did not land on a terminal
-    lane. ``on_wp_terminal`` itself is a no-op for a WP that never had a
+    site is never added here. No-op for a move that ended nothing. ``on_wp_terminal`` itself is a no-op for a WP that never had a
     claim-base ref (a lane WP, or a WP claimed before this ref existed), so
     this call is safe to make unconditionally for every terminal transition.
     """
-    if not is_terminal(str(event.to_lane)):
+    if _ending(lifecycle, event) is None:
         return
 
     from specify_cli.lanes.claim_base import on_wp_terminal  # noqa: PLC0415
@@ -1223,19 +1214,20 @@ def _tombstone_lane_workspace_context_on_cancel(
     mission_slug: str,
     read_feature_dir: Path,
     event: StatusEvent,
+    lifecycle: RecordedLifecycle,
 ) -> None:
-    """Delete a lane's ``.kittify/workspaces/<slug>-<lane>.json`` once a
-    ``canceled`` transition leaves every WP sharing that lane terminal.
+    """Delete a lane's ``.kittify/workspaces/<slug>-<lane>.json`` once a move that ends
+    work without landing it leaves every WP sharing that lane ended.
 
     FR-005 / C-004: additive only — this changes no validation, persistence,
-    or fan-out behavior for any other transition. No-ops when: the transition is not into ``canceled``; the mission has
+    or fan-out behavior for any other transition. No-ops when: the move did not end the work, or landed it; the mission has
     no ``lanes.json`` (flat/legacy execution has no lane-scoped context to
     tombstone); the WP is not lane-owned; or the lane still has a
-    non-terminal WP. ``delete_context`` is a pure, order-independent unlink
+    WP whose work has not ended. ``delete_context`` is a pure, order-independent unlink
     (no worktree gate) — safe to call even when the context file was never
     created (planning-artifact WPs) or was already removed.
     """
-    if event.to_lane != Lane.CANCELED:
+    if _ending(lifecycle, event) != "unlanded":
         return
 
     from mission_runtime import MissionArtifactKind, placement_seam  # noqa: PLC0415
@@ -1254,7 +1246,7 @@ def _tombstone_lane_workspace_context_on_cancel(
         return
 
     snapshot = materialize_snapshot(read_feature_dir)
-    if not _lane_wp_ids_all_terminal(snapshot.work_packages, lane.wp_ids):
+    if not all(has_ended(snapshot.work_packages.get(wp_id)) for wp_id in lane.wp_ids):
         return
 
     workspace_name = worktree_dir_name(mission_slug, lane_id=lane.lane_id)
@@ -1309,18 +1301,6 @@ def status_write_refusal(
     )
 
 
-def _retargeted_identity(identity: _TransactionIdentity, retarget: tuple[str, str] | None) -> _TransactionIdentity:
-    """*identity* with a destination equal to ``retarget[0]`` swapped for ``retarget[1]`` (#7692).
-
-    The same one-resolution swap :func:`status_write_refusal` applies: only a resolved
-    destination equal to the old recorded target (a coordination-less topology) moves; a
-    coordination destination is left alone by construction. ``None`` returns *identity*.
-    """
-    if retarget is None or identity.destination_ref != retarget[0]:
-        return identity
-    return replace(identity, destination_ref=retarget[1])
-
-
 def _held_lane(request: TransitionRequest) -> Callable[[], str]:
     """A reader of the lane ``request``'s Work Package holds on the transaction's status surface (the coordination branch).
 
@@ -1349,7 +1329,6 @@ def emit_status_transition_transactional(
     *,
     operation: str | None = None,
     capability: GuardCapability = GuardCapability.STANDARD,
-    retarget: tuple[str, str] | None = None,
 ) -> StatusEvent:
     """The single transactional door (contract §2, transactional column).
 
@@ -1361,12 +1340,6 @@ def emit_status_transition_transactional(
     pinned by ``test_transactional_emit_fails_closed_when_coordination_branch_
     missing``); a pipeline refusal (``TransitionError``) raises before anything
     is recorded.
-
-    ``retarget=(recorded, new)`` (#7692): a consolidate retarget's pre-claim
-    operator attestations land on the new target, not the old recorded one:
-    a resolved destination equal to ``recorded`` is swapped for ``new``
-    (:func:`_retargeted_identity`, the swap :func:`status_write_refusal` probes).
-    ``None`` keeps today's behaviour.
     """
     feature_dir = request.feature_dir or request.mission_dir
     mission_slug = request.mission_slug or request._legacy_mission_slug
@@ -1374,7 +1347,6 @@ def emit_status_transition_transactional(
         raise TypeError("transactional status emit requires feature_dir, mission_slug, and wp_id")
 
     identity, topology_available = _resolve_transaction_entry(request, mission_slug)
-    identity = _retargeted_identity(identity, retarget)
     if not topology_available:
         # WP04/FR-004 (rows 7-8): coord topology commits to the coord worktree;
         # coord-less topologies keep the primary-uncommitted write path. The
@@ -1403,9 +1375,10 @@ def emit_status_transition_transactional(
         # transaction against ``txn.feature_dir`` (FR-013) -- the declared deps
         # come from the WP file on the primary planning surface.
         snapshot = _emit._reduce_write_surface(txn.feature_dir)
+        _emit._refuse_a_stopped_move(snapshot, identity.feature_dir, request.wp_id)
         from_lane = str(_emit._derive_from_lane(txn.feature_dir, request.wp_id, snapshot=snapshot))
         readiness = _emit._resolve_dependency_readiness(identity.feature_dir, request.wp_id, snapshot, owned=identity.owned)
-        lifecycle = _emit.resolve_work_package_lifecycle(identity.feature_dir, owned=identity.owned)
+        lifecycle, opening_states = _emit.resolve_move_rules(identity.feature_dir, owned=identity.owned)
         from specify_cli.status.lane_head import read_lane_head  # noqa: PLC0415
 
         prepared = prepare_transition(
@@ -1415,6 +1388,7 @@ def emit_status_transition_transactional(
             mission_id=identity.mission_id,
             from_lane=from_lane,
             lifecycle=lifecycle,
+            opening_states=opening_states,
             readiness=readiness,
             lane_head_reader=read_lane_head,
             repo_root=_repo_root_for_feature(txn.feature_dir, request.repo_root),
@@ -1439,6 +1413,7 @@ def emit_status_transition_transactional(
             mission_slug=mission_slug,
             read_feature_dir=txn.feature_dir,
             event=event,
+            lifecycle=lifecycle,
         )
         # WP02 review cycle 2 nit: this clear runs INSIDE the transaction
         # body, i.e. before BookkeepingTransaction's own commit lands at the
@@ -1453,7 +1428,7 @@ def emit_status_transition_transactional(
         # for_review gate REFUSE rather than pass vacuously (Issue-1-item-d,
         # _evaluate_repo_root_lane_gate) -- so the failure direction of this
         # window is fail-closed, never a false pass.
-        _clear_claim_base_on_terminal(repo_root=identity.repo_root, mission_slug=mission_slug, event=event)
+        _clear_claim_base_on_terminal(repo_root=identity.repo_root, mission_slug=mission_slug, event=event, lifecycle=lifecycle)
     # The transaction commits the move as its block exits; only then is the step's role decided.
     authority.settle_step(decisions)
     return event
@@ -1497,6 +1472,8 @@ def emit_inner_state_changed_transactional(
     operation: str | None = None,
     capability: GuardCapability = GuardCapability.STANDARD,
     owned: OwnedCheckout | None = None,
+    policy_metadata: Mapping[str, Any] | None = None,
+    authority_record: Mapping[str, str] | None = None,
 ) -> InnerStateChanged:
     """Record one off-axis ``InnerStateChanged`` annotation through the transactional door (FR-007).
 
@@ -1505,6 +1482,7 @@ def emit_inner_state_changed_transactional(
     delegates to :func:`specify_cli.status.emit.emit_inner_state_changed`, which records it
     with the same Events write service. An explicitly owned checkout requires a transaction
     and never falls back to another checkout.
+    *policy_metadata* and *authority_record* are what an operator's act records with its reason.
     The narrow :func:`_annotation_transaction_topology` predicate reads
     the stored topology before consulting transaction availability, avoiding
     the over-broad legacy-meta arm that previously made a flat mission look
@@ -1555,6 +1533,8 @@ def emit_inner_state_changed_transactional(
             mission_slug=mission_slug,
             at=at,
             repo_root=repo_root,
+            policy_metadata=policy_metadata,
+            authority_record=authority_record,
         )
 
     annotation_topology = _annotation_transaction_topology(identity, mission_slug)
@@ -1567,6 +1547,8 @@ def emit_inner_state_changed_transactional(
         actor=actor,
         at=at or now_utc_iso(),
         event_id=_emit._generate_ulid(),
+        policy_metadata=policy_metadata,
+        authority=authority_record,
     )
     # The acquire shape is the shared one (``_acquire_status_transaction``):
     # ``identity.owned`` threads the owned checkout through identically here.
@@ -1654,9 +1636,10 @@ def emit_status_transition_batch_transactional(
         # verdict is resolved in-transaction against ``txn.feature_dir``
         # (FR-013) with the declared deps from the primary WP file.
         snapshot = _emit._reduce_write_surface(txn.feature_dir)
+        _emit._refuse_a_stopped_move(snapshot, identity.feature_dir, first.wp_id)
         from_lane = str(_emit._derive_from_lane(txn.feature_dir, first.wp_id, snapshot=snapshot))
         readiness = _emit._resolve_dependency_readiness(identity.feature_dir, first.wp_id, snapshot, owned=identity.owned)
-        lifecycle = _emit.resolve_work_package_lifecycle(identity.feature_dir, owned=identity.owned)
+        lifecycle, opening_states = _emit.resolve_move_rules(identity.feature_dir, owned=identity.owned)
         built = _prepare_batch_in_transaction(
             requests,
             first_feature_dir_raw=first_feature_dir_raw,
@@ -1665,6 +1648,7 @@ def emit_status_transition_batch_transactional(
             mission_id=identity.mission_id,
             from_lane=from_lane,
             lifecycle=lifecycle,
+            opening_states=opening_states,
             readiness=readiness,
             asset_verdicts=asset_verdicts,
         )
@@ -1710,6 +1694,7 @@ def _prepare_batch_in_transaction(
     mission_id: str | None,
     from_lane: str,
     lifecycle: RecordedLifecycle,
+    opening_states: frozenset[str],
     readiness: DependencyReadiness,
     asset_verdicts: AssetGuardVerdicts | None = None,
 ) -> list[tuple[PreparedTransition, StatusEvent, TransitionRequest]]:
@@ -1759,6 +1744,7 @@ def _prepare_batch_in_transaction(
             mission_id=mission_id,
             from_lane=from_lane,
             lifecycle=lifecycle,
+            opening_states=opening_states,
             readiness=readiness,
             at=(started_at + timedelta(microseconds=len(built))).isoformat(),
             lane_head_reader=read_lane_head,
