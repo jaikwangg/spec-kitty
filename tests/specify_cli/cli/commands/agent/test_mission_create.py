@@ -932,7 +932,7 @@ def test_resume_probe_reports_found_for_healthy_coordination_routed_create(
 
 
 @pytest.mark.parametrize("branch_preexists", [False, True])
-def test_mission_created_persistence_failure_is_nonzero_and_probe_recoverable(
+def test_mission_created_persistence_failure_is_nonzero_and_leaves_no_scaffold(
     tmp_path: Path,
     branch_preexists: bool,
 ) -> None:
@@ -986,15 +986,9 @@ def test_mission_created_persistence_failure_is_nonzero_and_probe_recoverable(
     if original_start_tip is not None:
         assert _git(tmp_path, "rev-parse", start_branch).stdout.strip() == original_start_tip
     assert _git(tmp_path, "diff", "--cached", "--name-only").stdout.splitlines() == staged_before
-    partial_dirs = list((tmp_path / "kitty-specs").iterdir())
-    assert len(partial_dirs) == 1
-
-    assert probe.exit_code == 1
-    probe_payload = _json_payload_from_output(probe.output)
-    assert probe_payload["resume_state"] == "malformed"
-    # The injected ``MissionCreated`` failure leaves no ledger, which is what the probe names.
-    problems_text = " ".join(probe_payload["problems"])
-    assert "the Mission has no ledger" in problems_text, problems_text
+    # The rollback deleted the coordination branch the scaffold names, so the scaffold goes too.
+    assert list((tmp_path / "kitty-specs").glob("event-persistence-failure-*")) == []
+    assert _json_payload_from_output(probe.output)["resume_state"] == "not_found", probe.output
 
 
 def _install_aborting_pre_commit_hook(repo: Path) -> None:
@@ -1007,26 +1001,40 @@ def _install_aborting_pre_commit_hook(repo: Path) -> None:
     _git(repo, "config", "core.hooksPath", str(hooks))
 
 
-@pytest.mark.parametrize(("topology", "expected_probe"), [("coord", "not_found"), ("single_branch", "found")])
-def test_pre_commit_hook_abort_leaves_no_malformed_scaffold(tmp_path: Path, topology: str, expected_probe: str, predetermined_ledger: PredeterminedLedger) -> None:
-    """#7494: a pre-commit hook that aborts the create commit must not leave a
-    scaffold whose ``meta.json`` declares a coordination branch the rollback
-    deleted. ``coord`` rolls back fully (probe ``not_found``, a retry after
-    fixing the hook yields exactly one Mission); ``single_branch`` keeps its
-    resumable scaffold (probe ``found``). Neither is ever ``MISSION_RESUME_MALFORMED``."""
+@pytest.mark.parametrize(
+    ("topology", "target", "expected_probe"),
+    [
+        pytest.param("coord", "develop", "not_found", id="coord"),
+        # Protected ``main`` mints a Mission branch, which the rollback deletes (#8646).
+        pytest.param("single_branch", "main", "not_found", id="deleted-mission-branch"),
+        # ``--start-branch`` creates the target, which the CLI rollback deletes (#7830).
+        pytest.param("single_branch", "start-branch", "not_found", id="deleted-start-branch"),
+        # No branch is minted, so the scaffold stays consistent and resumable (#7494).
+        pytest.param("single_branch", "develop", "found", id="resumable"),
+    ],
+)
+def test_pre_commit_hook_abort_leaves_no_malformed_scaffold(
+    tmp_path: Path, topology: str, target: str, expected_probe: str, predetermined_ledger: PredeterminedLedger
+) -> None:
+    """#7494, #8646, #7830: an aborting pre-commit hook leaves no scaffold naming a branch the rollback
+    deleted, so a retry after fixing the hook yields exactly one Mission. A scaffold whose branches all
+    survive stays for the resume probe."""
     _init_repo(tmp_path)
-    if topology == "coord":
-        # Protected ``main`` skips the scaffold commit, so no hook would run: create on an unprotected target.
-        _git(tmp_path, "checkout", "-q", "-b", "develop")
+    if target == "develop":
+        _check_out_feature_branch_with_main_primary(tmp_path, "develop")
+    start_args = ["--start-branch", "feat/hook-abort"] if target == "start-branch" else []
     _install_aborting_pre_commit_hook(tmp_path)
     slug = "hook-abort"
+    create_args = ["create", "--mission-type", "software-dev", slug, "--topology", topology, *start_args, "--json"]
+    create_args += _mission_summary_args("Hook Abort")
+    # An untracked file that predates the create survives its rollback (#7687).
+    notes = tmp_path / "kitty-specs" / "operator-notes.md"
+    notes.parent.mkdir(exist_ok=True)
+    notes.write_text("mine\n", encoding="utf-8")
 
     runner = CliRunner()
     with patch("specify_cli.cli.commands.agent.mission.locate_project_root", return_value=tmp_path):
-        created = runner.invoke(
-            mission_app,
-            ["create", "--mission-type", "software-dev", slug, "--topology", topology, "--json", *_mission_summary_args("Hook Abort")],
-        )
+        created = runner.invoke(mission_app, create_args)
         # The create sent its ``MissionCreated`` before the commit failed; supply that row by hand for the probe.
         for kept_meta in (tmp_path / "kitty-specs").glob("*/meta.json"):
             serve_mission_created(predetermined_ledger, json.loads(kept_meta.read_text(encoding="utf-8")))
@@ -1038,22 +1046,76 @@ def test_pre_commit_hook_abort_leaves_no_malformed_scaffold(tmp_path: Path, topo
     assert created.exit_code != 0, created.output
     payload = _json_payload_from_output(probe.output)
     assert payload["resume_state"] == expected_probe, payload
-    assert payload.get("error_code") != "MISSION_RESUME_MALFORMED", payload
-    for meta_path in (tmp_path / "kitty-specs").glob("*/meta.json"):
-        coord_branch = json.loads(meta_path.read_text(encoding="utf-8")).get("coordination_branch")
-        if coord_branch:
-            assert _branch_exists(tmp_path, coord_branch), f"{meta_path} declares deleted {coord_branch}"
+    assert notes.read_text(encoding="utf-8") == "mine\n"
     if expected_probe == "found":
         return
 
     _git(tmp_path, "config", "--unset", "core.hooksPath")
     with patch("specify_cli.cli.commands.agent.mission.locate_project_root", return_value=tmp_path):
-        retry = runner.invoke(
-            mission_app,
-            ["create", "--mission-type", "software-dev", slug, "--topology", topology, "--json", *_mission_summary_args("Hook Abort")],
-        )
+        retry = runner.invoke(mission_app, create_args)
     assert retry.exit_code == 0, retry.output
     assert len([p for p in (tmp_path / "kitty-specs").iterdir() if p.is_dir()]) == 1
+
+
+@pytest.mark.parametrize(
+    "create_flags",
+    [
+        pytest.param(["--topology", "coord"], id="coord"),
+        pytest.param(["--topology", "lanes", "--start-branch", "feat/late-abort"], id="start-branch"),
+        pytest.param([], id="default-topology"),
+    ],
+)
+def test_interrupt_after_the_scaffold_commit_leaves_one_mission_on_retry(tmp_path: Path, create_flags: list[str]) -> None:
+    """A failure once the scaffold is committed: the rollback takes the commit back, so the folder is judged afterwards."""
+    _init_repo(tmp_path)
+    _check_out_feature_branch_with_main_primary(tmp_path, "develop")
+    create_args = ["create", "--mission-type", "software-dev", "late-abort", *create_flags, "--json"]
+    create_args += _mission_summary_args("Late Abort")
+
+    runner = CliRunner()
+    # Distinct mid8s: a quick retry would otherwise reuse the first folder name and hide a leftover.
+    identities = patch("specify_cli.core.mission_creation._mint_mission_id", side_effect=["01KAAAAAAAAAAAAAAAAAAAAAAA", "01KBBBBBBBBBBBBBBBBBBBBBBB"])
+    with identities, patch("specify_cli.cli.commands.agent.mission.locate_project_root", return_value=tmp_path):
+        with patch("specify_cli.core.mission_creation._build_create_result", side_effect=KeyboardInterrupt):
+            interrupted = runner.invoke(mission_app, create_args)
+        retry = runner.invoke(mission_app, create_args)
+
+    assert interrupted.exit_code != 0, interrupted.output
+    assert retry.exit_code == 0, retry.output
+    assert len([p for p in (tmp_path / "kitty-specs").iterdir() if p.is_dir()]) == 1
+
+
+@pytest.mark.parametrize("commit_it", [False, True], ids=["staged", "committed"])
+@pytest.mark.parametrize(
+    "create_flags",
+    [
+        pytest.param(["--topology", "coord"], id="coord"),
+        pytest.param(["--topology", "lanes", "--start-branch", "feat/late-abort"], id="start-branch"),
+    ],
+)
+def test_interrupted_create_keeps_a_file_someone_else_gave_git(tmp_path: Path, create_flags: list[str], commit_it: bool) -> None:
+    """A hook or another actor staged or committed a file into the new folder: the rollback must not delete it."""
+    _init_repo(tmp_path)
+    _check_out_feature_branch_with_main_primary(tmp_path, "develop")
+    create_args = ["create", "--mission-type", "software-dev", "late-abort", *create_flags, "--json"]
+    create_args += _mission_summary_args("Late Abort")
+    foreign: list[Path] = []
+
+    def _add_foreign_file_then_abort(*_args: object, **_kwargs: object) -> None:
+        note = next((tmp_path / "kitty-specs").glob("late-abort-*")) / "theirs.md"
+        note.write_text("theirs\n", encoding="utf-8")
+        _git(tmp_path, "add", str(note))
+        if commit_it:
+            _git(tmp_path, "commit", "-m", "theirs", "--", str(note))
+        foreign.append(note)
+        raise KeyboardInterrupt
+
+    root = patch("specify_cli.cli.commands.agent.mission.locate_project_root", return_value=tmp_path)
+    with root, patch("specify_cli.core.mission_creation._build_create_result", side_effect=_add_foreign_file_then_abort):
+        interrupted = CliRunner().invoke(mission_app, create_args)
+
+    assert interrupted.exit_code != 0, interrupted.output
+    assert foreign[0].read_text(encoding="utf-8") == "theirs\n"
 
 
 @pytest.mark.parametrize("json_output", [True, False], ids=["json", "human"])
