@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 from kernel.errors import GuardedReadError
 from kernel.locks import machine_file_lock
 from kernel.paths import get_runtime_state_root
+from specify_cli.core.config import agent_user_folders
 from specify_cli.core.safe_delete import safe_rmdir, safe_unlink
 from specify_cli.runtime.generated_writer import generated_temporary_path, write_generated_file
 from specify_cli.tool_surface.operations import (
@@ -311,10 +312,15 @@ def _serialize_inventory(entries: dict[str, dict[str, object]], anchor: str) -> 
     return (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode()
 
 
-def _observation(path: Path, state: FileState, children: tuple[str, ...] | None = None, role: ObservationRole = "destination_probe") -> AssetObservation:
+def _observation(
+    path: Path, state: FileState, children: tuple[str, ...] | None = None, role: ObservationRole = "destination_probe", *, followed: bool = False
+) -> AssetObservation:
     if state.kind == "directory":
         info = path.lstat()
         return AssetObservation(path, replace(state, mtime_ns=None), children, (info.st_dev, info.st_ino), role)
+    if followed and state.kind == "symlink":
+        reached = path.stat()  # The link text alone misses a change further along a chain of links.
+        return AssetObservation(path, state, children, (reached.st_dev, reached.st_ino), role)
     return AssetObservation(path, state, children, role=role)
 
 
@@ -337,6 +343,9 @@ class AssetPreparation:
         self.owner, self.root, self.consent = owner, root, consent
         self.lock_path = cache / lock_name
         self.inventory = cache / f"{owner}-assets.json"
+        #: Each agent's own top-level folder (``~/.cursor``), the only place a link is followed.
+        self._agent_folders = frozenset(agent_root.parent for agent_root in known_roots)
+        self._followed: dict[Path, FileState] = {}
         self.observed: dict[Path, AssetObservation] = {}
         self.writes: dict[Path, AssetWrite] = {}
         self.dispositions: list[Disposition] = []
@@ -384,6 +393,10 @@ class AssetPreparation:
         ``read_content=False`` observes the node without reading its bytes — used
         only for owner lock files, whose read under a held mandatory lock is
         fatal on Windows and whose content is never verified (#4703).
+
+        A linked ancestor is refused, except an agent's own top-level folder:
+        people keep ``~/.cursor`` elsewhere and link to it (see
+        :meth:`_follow_agent_folder`).
         """
         for parent in reversed(path.parents):
             if parent != Path(parent.anchor):
@@ -391,17 +404,19 @@ class AssetPreparation:
                 system_alias = (
                     sys.platform == "darwin" and parent in {Path("/var"), Path("/tmp")} and state.kind == "symlink" and state.target == f"private/{parent.name}"  # noqa: S108 -- validate macOS system aliases, not a temporary file
                 )
-                if state.kind not in {"absent", "directory"} and not system_alias:
-                    raise ValueError(f"Asset parent is not a directory: {parent}")
+                if state.kind not in {"absent", "directory"} and not system_alias and self._followed.get(parent) != state:
+                    self._follow_agent_folder(parent, state)
                 existing_parent = self.observed.get(parent)
                 if existing_parent is None:
-                    self.observed[parent] = _observation(parent, state, role=role)
+                    self.observed[parent] = _observation(parent, state, role=role, followed=parent in self._followed)
                 elif role == "source_read" and existing_parent.role != "source_read":
                     self.observed[parent] = replace(existing_parent, role="source_read")
         state = node_state(path, read_content=read_content)
         children = tuple(sorted(p.name for p in path.iterdir())) if members and state.kind == "directory" else None
         previous = self.observed.get(path)
-        current = _observation(path, state, children if children is not None else previous.children if previous else None, role=role)
+        current = _observation(
+            path, state, children if children is not None else previous.children if previous else None, role=role, followed=path in self._followed
+        )
         if previous is not None and (previous.state, previous.identity) != (current.state, current.identity):
             # Effective role mirrors the stickiness rule just below: a path
             # already recorded (or now incoming) as a source read is source
@@ -412,6 +427,21 @@ class AssetPreparation:
             current = replace(current, role="source_read")
         self.observed[path] = current
         return state
+
+    def _follow_agent_folder(self, folder: Path, state: FileState) -> None:
+        """Accept *folder* when it is an agent's own folder linked to a directory; refuse anything else.
+
+        The observation records the link and the directory it reaches, so the
+        recheck refuses when either changed before the write. Two agents' folders
+        that reach one directory are refused: their files share names, and one
+        agent's would overwrite, or its retirement remove, the other's.
+        """
+        if state.kind != "symlink" or folder not in self._agent_folders or not folder.is_dir():
+            raise ValueError(f"Asset parent is not a directory: {folder}")
+        for other in sorted(agent_user_folders() - {folder}):
+            if os.path.isdir(other) and other.samefile(folder):
+                raise ValueError(f"Two agent folders are the same directory: {folder} and {other}")
+        self._followed[folder] = state
 
     def source(self, path: Path) -> bytes:
         """Read a required regular source, retaining its exact observations."""
@@ -1181,7 +1211,8 @@ def check_assets(assessment: OwnerAssessment) -> tuple[Diagnostic, ...]:
                 # finish()-observe time, so verifying its bytes protects nothing.
                 continue
             try:
-                current = _observation(observation.path, node_state(observation.path))
+                followed = observation.state.kind == "symlink" and observation.identity is not None
+                current = _observation(observation.path, node_state(observation.path), followed=followed)
             except OSError as exc:
                 # #4703: name the unreadable asset. A bare str(exc) on a Windows
                 # PermissionError drops exc.filename (it is None), leaving only
