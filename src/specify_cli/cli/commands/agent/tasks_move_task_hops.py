@@ -27,6 +27,7 @@ from specify_cli.status import (
     IMPLEMENTER_RESUBMISSION_ROLE,
     REJECTED,
     actor_full_identity,
+    ProfileSource,
     ResolvedBinding,
     Lane,
     ReviewResult,
@@ -37,6 +38,7 @@ from specify_cli.status import (
     build_status_actor,
     emission_event_verdict,
     resolve_lane_alias,
+    recorded_identity,
     role_for_hop,
 )
 
@@ -190,7 +192,7 @@ def _mt_hop_actor(st: _MoveTaskState, event: StatusEvent | None, current_event_l
 
 
 def _mt_structured_actor(st: _MoveTaskState, role: str, tool_identity: str) -> dict[str, str | None]:
-    """The structured 4-key ``{tool, role, profile, model}`` actor a move-task write records (#6400).
+    """The structured ``{tool, role, profile, profile_source, model}`` actor a move-task write records (#6400, #6721).
 
     An explicit ``--agent`` (already refused upfront when it does not parse) is parsed
     strictly (:func:`~specify_cli.status.build_status_actor`), as on mark-status and
@@ -203,7 +205,8 @@ def _mt_structured_actor(st: _MoveTaskState, role: str, tool_identity: str) -> d
     as ``tool``. A caller-supplied seed-shaped value is refused by the builder (#6754);
     the recorded path above is the only place a ``migration:`` identity is replayed. The
     dispatch binding (``--invocation-id`` / ``--profile``) wins for ``profile``/``model``.
-    No WP file is read: the frontmatter profile is never filled in (phase split, spec C-006).
+    A replayed identity keeps the profile and source its row recorded. A profile nobody described is filled
+    from the work package's frontmatter where the row is recorded, not here.
     """
     # Bound explicitly: mypy widens ``specify_cli.*`` returns to ``Any`` through ``follow_imports=skip``.
     actor: dict[str, str | None]
@@ -212,8 +215,20 @@ def _mt_structured_actor(st: _MoveTaskState, role: str, tool_identity: str) -> d
     else:
         # The identity came out of the log, not from a caller flag: replay it verbatim so a
         # recorded reconstruction seed keeps its seed status (#6754, #6400 review F3).
-        actor = actor_from_option(tool_identity, role, binding=st.resolved_binding, recorded=True)
+        identity, source = _mt_recorded_identity(st, tool_identity, role)
+        actor = actor_from_option(identity, role, binding=st.resolved_binding, recorded=True, recorded_source=source)
     return actor
+
+
+def _mt_recorded_identity(st: _MoveTaskState, identity: str, role: str) -> tuple[str, ProfileSource]:
+    """*identity* as the work package's newest row by it recorded it (:func:`~specify_cli.status.recorded_identity`)."""
+    from specify_cli.coordination.status_transition import read_event_stream_transactional
+
+    if not st.mission_slug:
+        return identity, ProfileSource.UNKNOWN
+    stream = read_event_stream_transactional(feature_dir=st.feature_dir, mission_slug=st.mission_slug, repo_root=st.main_repo_root, owned=st.owned)
+    recorded: tuple[str, ProfileSource] = recorded_identity(stream, st.task_id, identity, role)
+    return recorded
 
 
 def _mt_hop_role(st: _MoveTaskState, from_lane: str | Lane | None, target: str | Lane, *, records_review_verdict: bool = False) -> str:
