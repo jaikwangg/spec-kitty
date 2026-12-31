@@ -485,6 +485,20 @@ def test_resolve_primary_branch_bias_false_honors_current_when_common(tmp_path):
 
 
 @pytest.mark.usefixtures("_git_identity")
+def test_resolve_primary_branch_bias_false_without_origin_head(tmp_path):
+    """An ``origin`` without ``origin/HEAD`` (``git remote add`` plus ``fetch``
+    never sets it) still resolves to main, on main itself and on a topic branch
+    where only ``refs/remotes/origin/main`` exists."""
+    repo, _ = _create_remote_with_branch(tmp_path, "main")
+    run_command(["git", "remote", "set-head", "origin", "--delete"], cwd=repo)
+    assert resolve_primary_branch(repo, bias=False) == "main"
+
+    run_command(["git", "checkout", "-b", "feat/ticket-123"], cwd=repo)
+    run_command(["git", "branch", "-D", "main"], cwd=repo)
+    assert resolve_primary_branch(repo, bias=False) == "main"
+
+
+@pytest.mark.usefixtures("_git_identity")
 def test_resolve_primary_branch_accepts_explicit_current_branch(tmp_path):
     """The ``current_branch`` kwarg lets a caller pass the already-known checked-out
     branch (avoiding a second git call); with the default feature bias it wins

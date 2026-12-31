@@ -122,6 +122,26 @@ def test_protected_target_mints_and_checks_out_mission_branch(tmp_path: Path) ->
     assert main_tip == seed_tip
 
 
+def test_primary_without_origin_head_mints_mission_branch(tmp_path: Path) -> None:
+    """The Primary Branch stays protected when ``origin`` exists but ``origin/HEAD`` does not.
+
+    The configured list replaces the default protected names, so ``main`` is
+    protected here only because it resolves as the Primary Branch."""
+    repo = build_repo(tmp_path, target="main", protected=("release",), origin_head=False)
+    main_before = _git(repo, "rev-parse", "main")
+    result = make_mission(
+        repo,
+        "primary-no-origin-head",
+        topology=MissionTopology.SINGLE_BRANCH,
+        target_branch="main",
+    )
+
+    minted = _minted_branch_name(result.mission_slug, str(result.meta.get("mission_id", "")))
+    assert _git(repo, "branch", "--show-current") == minted
+    assert result.meta.get("mission_branch") == minted
+    assert _git(repo, "rev-parse", "main") == main_before
+
+
 def test_commit_to_target_flag_skips_mint(tmp_path: Path) -> None:
     repo = _seed_repo(tmp_path, name="commit-to-target")
     result = make_mission(
